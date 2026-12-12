@@ -141,6 +141,16 @@ impl PortalScreenCapture {
         }
     }
 
+    /// Returns the hash of the most recently acquired frame (or acquires one).
+    pub async fn capture_frame_hash(&self) -> Result<u64, BackendError> {
+        Ok(self.acquire_frame().await?.hash)
+    }
+
+    /// Returns the hash of the last frame returned to the MCP client (`0` if none yet).
+    pub fn last_returned_hash(&self) -> u64 {
+        self.last_returned_hash.load(Ordering::Relaxed)
+    }
+
     /// Waits until consecutive frames remain unchanged for `stable_ms`, up to `timeout_ms`.
     pub async fn wait_for_ui_idle(
         &self,

@@ -81,6 +81,24 @@ impl CoordMapper {
         (lx, ly)
     }
 
+    /// Maps logical compositor `(lx, ly)` back to physical screenshot pixels.
+    pub fn logical_to_screenshot(
+        &self,
+        lx: f64,
+        ly: f64,
+        phys_dims: Option<(u32, u32)>,
+    ) -> (f64, f64) {
+        let Some((phys_w, phys_h)) = phys_dims else {
+            return (lx - self.logical_origin_x, ly - self.logical_origin_y);
+        };
+        if phys_w == 0 || phys_h == 0 || self.logical_width <= 0.0 || self.logical_height <= 0.0 {
+            return (lx, ly);
+        }
+        let px = (lx - self.logical_origin_x) * (f64::from(phys_w) / self.logical_width);
+        let py = (ly - self.logical_origin_y) * (f64::from(phys_h) / self.logical_height);
+        (px, py)
+    }
+
     /// Maps a logical compositor rectangle (e.g., from AT-SPI2 / KWin) into physical screenshot pixels.
     pub fn logical_rect_to_screenshot(&self, rect: Rect, phys_dims: Option<(u32, u32)>) -> Rect {
         let Some((phys_w, phys_h)) = phys_dims else {
@@ -117,6 +135,12 @@ mod coord_tests {
         let (ox, oy) = offset_mapper.screenshot_to_logical(960.0, 540.0, Some((1920, 1080)));
         assert!((ox - 2560.0).abs() < 1e-6);
         assert!((oy - 360.0).abs() < 1e-6);
+
+        // Inverse mapping for 125% fractional scaling (1920x1080 -> 1536x864).
+        let frac = CoordMapper::from_logical_bounds(0, 0, 1536, 864);
+        let (px, py) = frac.logical_to_screenshot(320.0, 86.4, Some((1920, 1080)));
+        assert!((px - 400.0).abs() < 1e-6);
+        assert!((py - 108.0).abs() < 1e-6);
     }
 }
 

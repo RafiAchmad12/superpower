@@ -135,6 +135,19 @@ impl UbuntuBackend {
         mapper.screenshot_to_logical(px_x, px_y, phys)
     }
 
+    /// Converts logical compositor coordinates back into physical screenshot pixel coordinates.
+    pub async fn logical_to_screenshot(&self, lx: f64, ly: f64) -> (f64, f64) {
+        let guard = self.session.lock().await;
+        let Some(active) = guard.as_ref() else {
+            return (lx, ly);
+        };
+        let Some(mapper) = active.logical_mapper else {
+            return (lx, ly);
+        };
+        let phys = active.capture.latest_physical_size().await;
+        mapper.logical_to_screenshot(lx, ly, phys)
+    }
+
     /// Converts a logical window rectangle into physical screenshot pixels for cropping/OCR.
     pub async fn logical_rect_to_screenshot(
         &self,

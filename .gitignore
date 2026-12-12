@@ -16,3 +16,6 @@ policy.json
 *.swo
 .idea/
 .vscode/
+
+# Legacy Python pipeline (kept locally only for reference)
+/legacy-engine/

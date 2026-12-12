@@ -13,6 +13,8 @@ pub struct ScreenshotParams {
     pub format: Option<ImageFormat>,
     /// Overlay Set-of-Mark numbered bounding boxes on interactive AT-SPI2 elements (defaults to false).
     pub annotate: Option<bool>,
+    /// Overlay pixel coordinate ruler grid and live cursor crosshair (defaults to false).
+    pub ruler: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -27,6 +29,10 @@ pub struct ZoomParams {
     pub height: u32,
     /// Output image format (`jpeg`, `png`, or `webp`; defaults to `png` for sharp text).
     pub format: Option<ImageFormat>,
+    /// Nearest-neighbor upscale factor (`1..=4`; defaults to `1`).
+    pub scale: Option<u8>,
+    /// Overlay full-screen pixel ruler ticks and cursor crosshair onto the zoomed crop (defaults to false).
+    pub ruler: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -41,6 +47,8 @@ pub struct ClickParams {
     pub count: Option<u8>,
     /// Modifiers held during the click.
     pub modifiers: Option<Vec<KeyModifier>>,
+    /// Verify that screen pixels changed after clicking (returns an error if UI did not respond).
+    pub verify_changed: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -89,6 +97,8 @@ pub struct TypeTextParams {
     pub text: String,
     /// Optional window ID to focus and verify before typing (prevents keystroke leaks).
     pub target_window: Option<u64>,
+    /// Verify that screen pixels changed after typing (returns an error if UI did not respond).
+    pub verify_changed: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -99,6 +109,8 @@ pub struct PressKeysParams {
     pub repeat: Option<u32>,
     /// Optional window ID to focus and verify before pressing keys.
     pub target_window: Option<u64>,
+    /// Verify that screen pixels changed after pressing keys (returns an error if UI did not respond).
+    pub verify_changed: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -210,6 +222,8 @@ pub enum WaitCondition {
     TextVisible,
     /// Wait until screen pixels stabilize (no visual changes for `stable_ms`).
     UiIdle,
+    /// Wait until screen pixels change relative to the initial frame.
+    ScreenChanged,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -259,6 +273,7 @@ pub enum BatchTool {
     FindText,
     WaitFor,
     AssertFocused,
+    AssertScreenChanged,
     AssertTextVisible,
     AssertWindowOpen,
     Sleep,

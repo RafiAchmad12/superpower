@@ -83,6 +83,47 @@ pub fn find_application<'a>(apps: &'a [DesktopApp], query: &str) -> Option<&'a D
         })
 }
 
+/// Returns up to 3 closest application suggestions (`Name [id]`) for typo recovery.
+pub fn suggest_applications(apps: &[DesktopApp], query: &str) -> Vec<String> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut scored: Vec<(usize, String)> = apps
+        .iter()
+        .filter_map(|app| {
+            let best_token = app
+                .id
+                .split(['-', '.', '_'])
+                .chain(app.name.split_whitespace())
+                .map(|tok| levenshtein(&q, &tok.to_lowercase()))
+                .min()
+                .unwrap_or(usize::MAX);
+            let d_id = levenshtein(&q, &app.id.to_lowercase());
+            let d_name = levenshtein(&q, &app.name.to_lowercase());
+            let best = best_token.min(d_id).min(d_name);
+            (best <= (q.len() / 2).max(2)).then(|| (best, format!("{} [{}]", app.name, app.id)))
+        })
+        .collect();
+    scored.sort_by_key(|(d, _)| *d);
+    scored.into_iter().take(3).map(|(_, s)| s).collect()
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let b_chars: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
+    let mut curr = vec![0; b_chars.len() + 1];
+    for (i, ca) in a.chars().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b_chars.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b_chars.len()]
+}
+
 /// Launches a `.desktop` entry detached on the desktop session without invoking a shell.
 pub async fn launch_application(app: &DesktopApp) -> Result<(), BackendError> {
     if command_succeeds("gio", &["launch".into(), app.path.display().to_string()]).await {
@@ -376,5 +417,7 @@ NoDisplay=true
             "google-chrome"
         );
         assert!(find_application(&apps, "nonexistent").is_none());
+        let hints = suggest_applications(&apps, "chorme");
+        assert!(hints.iter().any(|h| h.contains("google-chrome")));
     }
 }

@@ -14,7 +14,10 @@ use serde::Serialize;
 
 use crate::{
     backend::{
-        apps::{find_application, launch_application, open_target, scan_applications},
+        apps::{
+            find_application, launch_application, open_target, scan_applications,
+            suggest_applications,
+        },
         traits::{
             AppInfo, CapturedFrame, Clipboard, ImageFormat, InputDriver, MouseButton, Rect,
             ScreenCapture, WindowInfo, WindowManager,
@@ -34,8 +37,9 @@ use crate::{
     },
     perception::{
         atspi_tree::format_ui_tree,
+        image_codec::upscale_nearest,
         ocr::{OcrMatch, find_text_in_image},
-        som_overlay::render_som_overlay,
+        som_overlay::{render_ruler_overlay, render_som_overlay},
     },
 };
 
@@ -107,14 +111,19 @@ impl SuperpowerServer {
         }
         let (capture, _) = self.backend.ensure_session().await?;
         let fmt = params.format.unwrap_or(ImageFormat::Jpeg);
+        let draw_som = params.annotate.unwrap_or(false);
+        let draw_ruler = params.ruler.unwrap_or(false);
 
-        if params.annotate.unwrap_or(false) {
-            let elements = self
-                .backend
-                .inspector()
-                .inspect_tree(None, None, true)
-                .await
-                .unwrap_or_default();
+        if draw_som || draw_ruler {
+            let elements = if draw_som {
+                self.backend
+                    .inspector()
+                    .inspect_tree(None, None, true)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let mut elements_for_overlay = elements.clone();
             for el in &mut elements_for_overlay {
                 let mut scaled = self.backend.logical_rect_to_screenshot(el.bounds).await;
@@ -124,13 +133,35 @@ impl SuperpowerServer {
                 }
                 el.bounds = scaled;
             }
+            let origin_x = params.region.map_or(0, |r| r.x.max(0));
+            let origin_y = params.region.map_or(0, |r| r.y.max(0));
+            let cursor_px = if draw_ruler {
+                self.current_cursor_screenshot_px().await
+            } else {
+                None
+            };
             let frame = capture
                 .capture_with_overlay(params.region, fmt, move |img| {
-                    render_som_overlay(img, &elements_for_overlay)
+                    let mut out = if draw_som {
+                        render_som_overlay(img, &elements_for_overlay)
+                    } else {
+                        img.clone()
+                    };
+                    if draw_ruler {
+                        out = render_ruler_overlay(&out, origin_x, origin_y, 1, cursor_px);
+                    }
+                    out
                 })
                 .await?;
-            let legend = format_ui_tree(&elements);
-            return Ok((frame, legend));
+            let summary = if draw_som {
+                format_ui_tree(&elements)
+            } else {
+                format!(
+                    "{}x{} ({}, ruler=true)",
+                    frame.width, frame.height, frame.source
+                )
+            };
+            return Ok((frame, summary));
         }
 
         let frame = match params.region {
@@ -144,29 +175,93 @@ impl SuperpowerServer {
     pub(crate) async fn exec_zoom(&self, params: ZoomParams) -> Result<CapturedFrame, ErrorData> {
         let (capture, _) = self.backend.ensure_session().await?;
         let fmt = params.format.unwrap_or(ImageFormat::Png);
-        let frame = capture
-            .capture_region(
-                Rect {
-                    x: params.x,
-                    y: params.y,
-                    width: params.width,
-                    height: params.height,
-                },
-                fmt,
-            )
-            .await?;
+        let scale = params.scale.unwrap_or(1).clamp(1, 4);
+        let draw_ruler = params.ruler.unwrap_or(false);
+        let region = Rect {
+            x: params.x,
+            y: params.y,
+            width: params.width,
+            height: params.height,
+        };
+        if scale > 1 || draw_ruler {
+            let origin_x = region.x.max(0);
+            let origin_y = region.y.max(0);
+            let cursor_px = if draw_ruler {
+                self.current_cursor_screenshot_px().await
+            } else {
+                None
+            };
+            return Ok(capture
+                .capture_with_overlay(Some(region), fmt, move |img| {
+                    let scaled = upscale_nearest(img, scale);
+                    if draw_ruler {
+                        render_ruler_overlay(&scaled, origin_x, origin_y, scale, cursor_px)
+                    } else {
+                        scaled
+                    }
+                })
+                .await?);
+        }
+        let frame = capture.capture_region(region, fmt).await?;
         Ok(frame)
+    }
+
+    async fn current_cursor_screenshot_px(&self) -> Option<(f64, f64)> {
+        let (_, input) = self.backend.ensure_session().await.ok()?;
+        let (lx, ly) = input.cursor_position().await.ok()?;
+        Some(self.backend.logical_to_screenshot(lx, ly).await)
+    }
+
+    async fn snapshot_hash_if(&self, enabled: Option<bool>) -> Option<u64> {
+        if !enabled.unwrap_or(false) {
+            return None;
+        }
+        let (capture, _) = self.backend.ensure_session().await.ok()?;
+        capture.capture_frame_hash().await.ok()
+    }
+
+    async fn verify_changed_if(
+        &self,
+        before_hash: Option<u64>,
+        action_label: &str,
+    ) -> Result<Option<bool>, ErrorData> {
+        let Some(prev) = before_hash else {
+            return Ok(None);
+        };
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        let (capture, _) = self.backend.ensure_session().await?;
+        let after = capture.capture_frame_hash().await?;
+        if after == prev {
+            return Err(ErrorData::internal_error(
+                format!(
+                    "{action_label}: screen pixels did not change (target missed or window unfocused)"
+                ),
+                None,
+            ));
+        }
+        Ok(Some(true))
     }
 
     pub(crate) async fn exec_click(&self, params: ClickParams) -> Result<String, ErrorData> {
         self.backend.guard_mutation().await?;
+        let before = self.snapshot_hash_if(params.verify_changed).await;
         let (_, input) = self.backend.ensure_session().await?;
         let (lx, ly) = self.backend.screenshot_to_logical(params.x, params.y).await;
         let button = params.button.unwrap_or(MouseButton::Left);
         let count = params.count.unwrap_or(1).clamp(1, 3);
         let mods = params.modifiers.unwrap_or_default();
         input.click(lx, ly, button, count, &mods).await?;
-        Ok(format!("Clicked ({}, {})", params.x, params.y))
+        let verified = self
+            .verify_changed_if(before, &format!("click({}, {})", params.x, params.y))
+            .await?;
+        if verified == Some(true) {
+            Ok(format!(
+                "Clicked ({}, {}) [verified changed]",
+                params.x, params.y
+            ))
+        } else {
+            Ok(format!("Clicked ({}, {})", params.x, params.y))
+        }
     }
 
     pub(crate) async fn exec_move_pointer(
@@ -252,9 +347,14 @@ impl SuperpowerServer {
             self.backend.windows().ensure_focused(win_id).await?;
         }
         self.backend.guard_focused_window().await?;
+        let before = self.snapshot_hash_if(params.verify_changed).await;
         let (_, input) = self.backend.ensure_session().await?;
         input.type_text(&params.text).await?;
-        Ok("Typed text".to_string())
+        if self.verify_changed_if(before, "type_text").await? == Some(true) {
+            Ok("Typed text [verified changed]".to_string())
+        } else {
+            Ok("Typed text".to_string())
+        }
     }
 
     pub(crate) async fn exec_press_keys(
@@ -266,10 +366,19 @@ impl SuperpowerServer {
             self.backend.windows().ensure_focused(win_id).await?;
         }
         self.backend.guard_focused_window().await?;
+        let before = self.snapshot_hash_if(params.verify_changed).await;
         let (_, input) = self.backend.ensure_session().await?;
         let repeat = params.repeat.unwrap_or(1).clamp(1, 50);
         input.press_keys(&params.keys, repeat).await?;
-        Ok(format!("Pressed {}", params.keys))
+        if self
+            .verify_changed_if(before, &format!("press_keys({})", params.keys))
+            .await?
+            == Some(true)
+        {
+            Ok(format!("Pressed {} [verified changed]", params.keys))
+        } else {
+            Ok(format!("Pressed {}", params.keys))
+        }
     }
 
     pub(crate) async fn exec_hold_keys(&self, params: HoldKeysParams) -> Result<String, ErrorData> {
@@ -521,11 +630,62 @@ impl SuperpowerServer {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
             }
+            WaitCondition::ScreenChanged => {
+                let (capture, _) = self.backend.ensure_session().await?;
+                let initial_hash = capture.capture_frame_hash().await?;
+                loop {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    let current = capture.capture_frame_hash().await?;
+                    if current != initial_hash {
+                        return Ok("Screen changed".to_string());
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(ErrorData::internal_error(
+                            format!("timed out after {timeout_ms}ms waiting for screen_changed"),
+                            None,
+                        ));
+                    }
+                }
+            }
         }
+    }
+
+    pub(crate) async fn exec_assert_screen_changed(
+        &self,
+        baseline_hash: u64,
+    ) -> Result<String, ErrorData> {
+        let (capture, _) = self.backend.ensure_session().await?;
+        let prev = if baseline_hash != 0 {
+            baseline_hash
+        } else {
+            capture.last_returned_hash()
+        };
+        if prev == 0 {
+            return Err(ErrorData::invalid_params(
+                "assert_screen_changed requires a prior screenshot or frame hash",
+                None,
+            ));
+        }
+        let current = capture.capture_frame_hash().await?;
+        if current == prev {
+            return Err(ErrorData::internal_error(
+                "assertion failed: screen pixels did not change since previous frame",
+                None,
+            ));
+        }
+        Ok("verified screen changed".to_string())
     }
 
     pub(crate) async fn exec_assert_focused(&self, target: &str) -> Result<String, ErrorData> {
         let windows = self.backend.windows().list_windows().await?;
+        if windows.is_empty() {
+            return Err(ErrorData::internal_error(
+                format!(
+                    "assertion failed: cannot verify focus on '{target}' because no windows were reported (enable GNOME Window Calls extension or AT-SPI2 toolkit-accessibility)"
+                ),
+                None,
+            ));
+        }
         let win = find_matching_window(&windows, &target.to_lowercase()).ok_or_else(|| {
             ErrorData::internal_error(
                 format!("assertion failed: window '{target}' not found"),
@@ -546,6 +706,14 @@ impl SuperpowerServer {
 
     pub(crate) async fn exec_assert_window_open(&self, target: &str) -> Result<String, ErrorData> {
         let windows = self.backend.windows().list_windows().await?;
+        if windows.is_empty() {
+            return Err(ErrorData::internal_error(
+                format!(
+                    "assertion failed: cannot verify window '{target}' because no windows were reported (enable GNOME Window Calls extension or AT-SPI2 toolkit-accessibility)"
+                ),
+                None,
+            ));
+        }
         let win = find_matching_window(&windows, &target.to_lowercase()).ok_or_else(|| {
             ErrorData::internal_error(
                 format!("assertion failed: window '{target}' is not open"),
@@ -724,13 +892,20 @@ impl SuperpowerServer {
 
     #[tool(
         name = "cursor_position",
-        description = "Return the last known pointer (x, y) coordinates."
+        description = "Return the pointer coordinates in both logical compositor space and physical screenshot pixels."
     )]
     async fn cursor_position(&self) -> Result<CallToolResult, ErrorData> {
         let (_, input) = self.backend.ensure_session().await?;
         let (x, y) = input.cursor_position().await?;
+        let (sx, sy) = self.backend.logical_to_screenshot(x, y).await;
         Ok(CallToolResult::success(vec![ContentBlock::text(
-            serde_json::json!({ "x": x, "y": y }).to_string(),
+            serde_json::json!({
+                "x": x,
+                "y": y,
+                "screenshot_x": sx.round(),
+                "screenshot_y": sy.round()
+            })
+            .to_string(),
         )]))
     }
 
@@ -799,7 +974,16 @@ impl SuperpowerServer {
             .await
             .map_err(|e| ErrorData::internal_error(format!("app scan panicked: {e}"), None))?;
         let app = find_application(&apps, &params.name).ok_or_else(|| {
-            ErrorData::invalid_params(format!("application '{}' not found", params.name), None)
+            let hints = suggest_applications(&apps, &params.name);
+            let hint_msg = if hints.is_empty() {
+                String::new()
+            } else {
+                format!(" (did you mean: {}?)", hints.join(", "))
+            };
+            ErrorData::invalid_params(
+                format!("application '{}' not found{hint_msg}", params.name),
+                None,
+            )
         })?;
 
         let before_ids: std::collections::HashSet<u64> = self

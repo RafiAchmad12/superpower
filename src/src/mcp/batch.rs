@@ -214,6 +214,10 @@ async fn execute_step(
             let msg = server.exec_assert_focused(&args.target).await?;
             Ok(StepOutcome::Message(msg))
         }
+        BatchTool::AssertScreenChanged => {
+            let msg = server.exec_assert_screen_changed(0).await?;
+            Ok(StepOutcome::Message(msg))
+        }
         BatchTool::AssertTextVisible => {
             let args: FindTextParams = parse_args(step)?;
             if let Ok(semantic) = server

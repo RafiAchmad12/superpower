@@ -51,6 +51,196 @@ pub fn render_som_overlay(img: &DynamicImage, elements: &[UiElement]) -> Dynamic
     DynamicImage::ImageRgba8(canvas)
 }
 
+/// Draws a pixel-coordinate ruler grid, top/left coordinate labels, and an optional
+/// live cursor crosshair onto an image (adapted from precision visual QA rulers).
+///
+/// `origin_x` and `origin_y` specify the full-screen pixel origin of the image (0, 0 for
+/// full screenshots, or `region.x`/`region.y` for cropped/zoomed views). `scale` is the
+/// integer nearest-neighbor upscale factor applied to the image (`1` for unscaled).
+pub fn render_ruler_overlay(
+    img: &DynamicImage,
+    origin_x: i32,
+    origin_y: i32,
+    scale: u8,
+    cursor_full_px: Option<(f64, f64)>,
+) -> DynamicImage {
+    let mut canvas = img.to_rgba8();
+    let w = canvas.width() as i32;
+    let h = canvas.height() as i32;
+    if w < 16 || h < 16 {
+        return DynamicImage::ImageRgba8(canvas);
+    }
+
+    let s = i32::from(scale.max(1));
+    let logical_w = w / s;
+    let major_step = if logical_w <= 480 {
+        50
+    } else if logical_w <= 1000 {
+        100
+    } else {
+        200
+    };
+    let minor_step = (major_step / 2).max(10);
+
+    // Subtle blended grid lines on major steps + crisp edge ticks on minor/major steps.
+    let first_x = ((origin_x + minor_step - 1) / minor_step) * minor_step;
+    let end_x = origin_x + w / s;
+    for dx in (first_x..end_x).step_by(minor_step as usize) {
+        let px = (dx - origin_x) * s;
+        if px <= 0 || px >= w {
+            continue;
+        }
+        let is_major = dx.rem_euclid(major_step) == 0;
+        let tick_len = if is_major { 10 } else { 5 };
+        if is_major {
+            for y in (tick_len..h).step_by(2) {
+                blend_pixel(&mut canvas, px as u32, y as u32, Rgba([0, 210, 255, 75]));
+            }
+            if px + 28 < w {
+                draw_badge_compact(&mut canvas, px + 2, 2, &dx.to_string(), PALETTE[0]);
+            }
+        }
+        for y in 0..tick_len.min(h) {
+            canvas.put_pixel(px as u32, y as u32, Rgba([255, 220, 60, 255]));
+        }
+    }
+
+    let first_y = ((origin_y + minor_step - 1) / minor_step) * minor_step;
+    let end_y = origin_y + h / s;
+    for dy in (first_y..end_y).step_by(minor_step as usize) {
+        let py = (dy - origin_y) * s;
+        if py <= 0 || py >= h {
+            continue;
+        }
+        let is_major = dy.rem_euclid(major_step) == 0;
+        let tick_len = if is_major { 10 } else { 5 };
+        if is_major {
+            for x in (tick_len..w).step_by(2) {
+                blend_pixel(&mut canvas, x as u32, py as u32, Rgba([0, 210, 255, 75]));
+            }
+            if py + 14 < h {
+                draw_badge_compact(&mut canvas, 2, py + 2, &dy.to_string(), PALETTE[1]);
+            }
+        }
+        for x in 0..tick_len.min(w) {
+            canvas.put_pixel(x as u32, py as u32, Rgba([255, 220, 60, 255]));
+        }
+    }
+
+    // Live cursor crosshair + coordinate badge if cursor lies within this view.
+    if let Some((cx_full, cy_full)) = cursor_full_px {
+        let lx = ((cx_full - f64::from(origin_x)) * f64::from(s)).round() as i32;
+        let ly = ((cy_full - f64::from(origin_y)) * f64::from(s)).round() as i32;
+        if lx >= 0 && lx < w && ly >= 0 && ly < h {
+            let cross_col = Rgba([255, 60, 120, 255]);
+            for d in -14..=14 {
+                if (lx + d) >= 0 && (lx + d) < w {
+                    canvas.put_pixel((lx + d) as u32, ly as u32, cross_col);
+                }
+                if (ly + d) >= 0 && (ly + d) < h {
+                    canvas.put_pixel(lx as u32, (ly + d) as u32, cross_col);
+                }
+            }
+            draw_rect_border(
+                &mut canvas,
+                (lx - 4).max(0),
+                (ly - 4).max(0),
+                (lx + 4).min(w - 1),
+                (ly + 4).min(h - 1),
+                1,
+                Rgba([255, 255, 255, 255]),
+            );
+            let bx = (lx + 10).min((w - 50).max(0));
+            let by = (ly + 10).min((h - 16).max(0));
+            let label = format!("{},{}", cx_full.round() as i32, cy_full.round() as i32);
+            draw_badge_compact(&mut canvas, bx, by, &label, cross_col);
+        }
+    }
+
+    DynamicImage::ImageRgba8(canvas)
+}
+
+fn blend_pixel(canvas: &mut RgbaImage, x: u32, y: u32, overlay: Rgba<u8>) {
+    let dst = *canvas.get_pixel(x, y);
+    let a = u16::from(overlay[3]);
+    let inv = 255 - a;
+    let r = ((u16::from(dst[0]) * inv + u16::from(overlay[0]) * a) / 255) as u8;
+    let g = ((u16::from(dst[1]) * inv + u16::from(overlay[1]) * a) / 255) as u8;
+    let b = ((u16::from(dst[2]) * inv + u16::from(overlay[2]) * a) / 255) as u8;
+    canvas.put_pixel(x, y, Rgba([r, g, b, 255]));
+}
+
+/// Compact 1x-scaled badge supporting digits and `,` for ruler ticks and cursor tags.
+fn draw_badge_compact(canvas: &mut RgbaImage, x: i32, y: i32, text: &str, border: Rgba<u8>) {
+    let char_w = 3i32;
+    let char_h = 5i32;
+    let gap = 1i32;
+    let pad = 2i32;
+    let glyphs: Vec<Option<usize>> = text
+        .bytes()
+        .filter_map(|b| {
+            if b.is_ascii_digit() {
+                Some(Some((b - b'0') as usize))
+            } else if b == b',' {
+                Some(None)
+            } else {
+                None
+            }
+        })
+        .collect();
+    if glyphs.is_empty() {
+        return;
+    }
+
+    let text_w = glyphs.len() as i32 * char_w + (glyphs.len() as i32 - 1) * gap;
+    let box_w = text_w + pad * 2;
+    let box_h = char_h + pad * 2;
+    let img_w = canvas.width() as i32;
+    let img_h = canvas.height() as i32;
+    if img_w < box_w || img_h < box_h {
+        return;
+    }
+    let bx = x.clamp(0, img_w - box_w);
+    let by = y.clamp(0, img_h - box_h);
+
+    for dy in 0..box_h {
+        for dx in 0..box_w {
+            let is_edge = dx == 0 || dy == 0 || dx == box_w - 1 || dy == box_h - 1;
+            canvas.put_pixel(
+                (bx + dx) as u32,
+                (by + dy) as u32,
+                if is_edge { border } else { BADGE_BG },
+            );
+        }
+    }
+
+    for (idx, g) in glyphs.iter().enumerate() {
+        let ox = bx + pad + idx as i32 * (char_w + gap);
+        let oy = by + pad;
+        match g {
+            Some(d) => {
+                let bits_rows = DIGITS_3X5[*d];
+                for (row, &bits) in bits_rows.iter().enumerate() {
+                    for col in 0..3 {
+                        if (bits & (1 << (2 - col))) != 0 {
+                            canvas.put_pixel(
+                                (ox + col) as u32,
+                                (oy + row as i32) as u32,
+                                TEXT_WHITE,
+                            );
+                        }
+                    }
+                }
+            }
+            None => {
+                // Comma glyph at bottom center
+                canvas.put_pixel((ox + 1) as u32, (oy + 3) as u32, TEXT_WHITE);
+                canvas.put_pixel(ox as u32, (oy + 4) as u32, TEXT_WHITE);
+            }
+        }
+    }
+}
+
 fn draw_rect_border(
     canvas: &mut RgbaImage,
     x0: i32,
@@ -174,5 +364,17 @@ mod tests {
         assert_eq!(*rgba.get_pixel(45, 30), PALETTE[0]);
         // Untouched corner remains background.
         assert_eq!(*rgba.get_pixel(0, 0), Rgba([30, 30, 30, 255]));
+    }
+
+    #[test]
+    fn draws_ruler_ticks_and_cursor_crosshair() {
+        let base =
+            DynamicImage::ImageRgba8(RgbaImage::from_pixel(300, 200, Rgba([20, 20, 20, 255])));
+        let out = render_ruler_overlay(&base, 100, 50, 1, Some((250.0, 150.0)));
+        let rgba = out.to_rgba8();
+        // Cursor at (250, 150) with origin (100, 50) maps to local (150, 100).
+        assert_eq!(*rgba.get_pixel(150, 100), Rgba([255, 60, 120, 255]));
+        // Top ruler major tick at local x = 100 (desktop x = 200).
+        assert_eq!(*rgba.get_pixel(100, 0), Rgba([255, 220, 60, 255]));
     }
 }

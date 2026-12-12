@@ -41,6 +41,19 @@ pub fn crop_image(img: &DynamicImage, region: Rect) -> Result<DynamicImage, Back
     Ok(img.crop_imm(x, y, w, h))
 }
 
+/// Nearest-neighbor integer upscaling (`1..=4`) for crisp pixel-level UI zoom inspection.
+pub fn upscale_nearest(img: &DynamicImage, scale: u8) -> DynamicImage {
+    let factor = u32::from(scale.clamp(1, 4));
+    if factor <= 1 {
+        return img.clone();
+    }
+    img.resize_exact(
+        img.width().saturating_mul(factor),
+        img.height().saturating_mul(factor),
+        image::imageops::FilterType::Nearest,
+    )
+}
+
 /// Encodes a `DynamicImage` into JPEG, PNG, or lossless/fast WebP bytes.
 pub fn encode_image(
     img: &DynamicImage,
@@ -195,5 +208,14 @@ mod tests {
 
         assert_eq!(h1, h2);
         assert_ne!(h1, h3);
+    }
+
+    #[test]
+    fn upscales_nearest_within_bounds() {
+        let img = sample_image(10, 8);
+        let zoomed = upscale_nearest(&img, 3);
+        assert_eq!(zoomed.width(), 30);
+        assert_eq!(zoomed.height(), 24);
+        assert_eq!(upscale_nearest(&img, 9).width(), 40);
     }
 }
