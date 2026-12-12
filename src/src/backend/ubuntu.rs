@@ -185,6 +185,9 @@ impl UbuntuBackend {
     }
 
     pub async fn is_paused(&self) -> bool {
+        if self.paths.pause_file.exists() {
+            return true;
+        }
         let guard = self.session.lock().await;
         match guard.as_ref() {
             Some(active) => active.input.is_paused().await,

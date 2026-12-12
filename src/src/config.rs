@@ -13,8 +13,10 @@ use serde::{Deserialize, Serialize};
 const APP_DIR_NAME: &str = "superpower-mcp";
 const STATE_FILE_NAME: &str = "state.json";
 const POLICY_FILE_NAME: &str = "policy.json";
+const LIVE_STATUS_FILE_NAME: &str = "live_status.json";
+const PAUSE_FILE_NAME: &str = "pause";
 
-/// Configurable safety guardrails for autonomous desktop control.
+/// Configurable safety guardrails and small-LLM harness defaults.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct SafetyPolicy {
@@ -26,6 +28,14 @@ pub struct SafetyPolicy {
     pub pause_on_human_override: bool,
     /// Case-insensitive substrings of sensitive apps/window titles to block interaction with.
     pub blocked_apps: Vec<String>,
+    /// Default pixel ruler & cursor crosshair overlay on screenshots (helps small LLMs).
+    pub default_ruler: bool,
+    /// Default human-like smooth pointer movement & natural typing cadence.
+    pub default_human_like: bool,
+    /// Optional default max width in pixels for full screenshots (e.g. 1280 saves ~55% vision tokens).
+    pub default_max_width: Option<u32>,
+    /// Show the floating "Agent is working with MCP" desktop status pill when serving.
+    pub show_status_bar: bool,
 }
 
 impl Default for SafetyPolicy {
@@ -39,6 +49,10 @@ impl Default for SafetyPolicy {
                 "bitwarden".to_string(),
                 "keepassxc".to_string(),
             ],
+            default_ruler: true,
+            default_human_like: true,
+            default_max_width: Some(1280),
+            show_status_bar: true,
         }
     }
 }
@@ -58,6 +72,8 @@ pub struct AppPaths {
     pub config_dir: PathBuf,
     pub state_file: PathBuf,
     pub policy_file: PathBuf,
+    pub status_file: PathBuf,
+    pub pause_file: PathBuf,
 }
 
 impl AppPaths {
@@ -80,10 +96,14 @@ impl AppPaths {
         let config_dir = base_dir.join(APP_DIR_NAME);
         let state_file = config_dir.join(STATE_FILE_NAME);
         let policy_file = config_dir.join(POLICY_FILE_NAME);
+        let status_file = config_dir.join(LIVE_STATUS_FILE_NAME);
+        let pause_file = config_dir.join(PAUSE_FILE_NAME);
         Self {
             config_dir,
             state_file,
             policy_file,
+            status_file,
+            pause_file,
         }
     }
 

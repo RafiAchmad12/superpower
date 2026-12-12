@@ -398,6 +398,109 @@ impl EiInputDriver {
     pub async fn is_paused(&self) -> bool {
         self.state.lock().await.paused
     }
+
+    /// Moves the pointer smoothly along a subtle ease-out curve from current position to `(x, y)`.
+    pub async fn move_pointer_human(
+        &self,
+        target_x: f64,
+        target_y: f64,
+    ) -> Result<(), BackendError> {
+        let sx = *self.cursor_x.lock().await;
+        let sy = *self.cursor_y.lock().await;
+        let dx = target_x - sx;
+        let dy = target_y - sy;
+        let dist = dx.hypot(dy);
+        if dist < 8.0 {
+            return self.move_abs_internal(target_x, target_y).await;
+        }
+        let steps = ((dist / 120.0).ceil() as usize).clamp(4, 8);
+        // Slight natural orthogonal arc proportional to distance, capped at 8px.
+        let arc = (dist * 0.015).min(8.0);
+        let nx = -dy / dist;
+        let ny = dx / dist;
+        for step in 1..steps {
+            let t = step as f64 / steps as f64;
+            let ease = 1.0 - (1.0 - t).powi(2);
+            let curve = (t * std::f64::consts::PI).sin() * arc;
+            let ix = sx + dx * ease + nx * curve;
+            let iy = sy + dy * ease + ny * curve;
+            self.move_abs_internal(ix, iy).await?;
+            tokio::time::sleep(Duration::from_millis(12)).await;
+        }
+        self.move_abs_internal(target_x, target_y).await?;
+        tokio::time::sleep(Duration::from_millis(18)).await;
+        Ok(())
+    }
+
+    /// Clicks at `(x, y)` using optional smooth human-like cursor interpolation.
+    pub async fn click_with_mode(
+        &self,
+        x: f64,
+        y: f64,
+        button: MouseButton,
+        count: u8,
+        modifiers: &[KeyModifier],
+        human_like: bool,
+    ) -> Result<(), BackendError> {
+        if human_like {
+            self.move_pointer_human(x, y).await?;
+        } else {
+            self.move_abs_internal(x, y).await?;
+        }
+        self.with_modifiers(modifiers, true).await?;
+        for _ in 0..count.max(1) {
+            self.button_event(button, true).await?;
+            if human_like {
+                tokio::time::sleep(Duration::from_millis(18)).await;
+            }
+            self.button_event(button, false).await?;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        self.with_modifiers(modifiers, false).await?;
+        Ok(())
+    }
+
+    /// Types text with optional human-like per-character cadence (`14..22ms` delay).
+    pub async fn type_text_with_mode(
+        &self,
+        text: &str,
+        human_like: bool,
+    ) -> Result<(), BackendError> {
+        for (idx, ch) in text.chars().enumerate() {
+            self.type_char_internal(ch).await?;
+            if human_like {
+                // Deterministic pseudo-jitter between 14ms and 24ms without needing rand crate.
+                let delay = 14 + ((idx as u64 * 7 + ch as u64) % 11);
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn type_char_internal(&self, ch: char) -> Result<(), BackendError> {
+        let resolved = {
+            let guard = self.state.lock().await;
+            guard.keymap.resolve_char(ch)
+        };
+        if let Some(k) = resolved {
+            if k.needs_altgr {
+                self.send_key(EVDEV_RIGHTALT, true).await?;
+            }
+            if k.needs_shift {
+                self.send_key(EVDEV_LEFTSHIFT, true).await?;
+            }
+            self.tap_evdev(k.evdev_code).await?;
+            if k.needs_shift {
+                self.send_key(EVDEV_LEFTSHIFT, false).await?;
+            }
+            if k.needs_altgr {
+                self.send_key(EVDEV_RIGHTALT, false).await?;
+            }
+            Ok(())
+        } else {
+            self.type_unicode_hex(ch).await
+        }
+    }
 }
 
 impl InputDriver for EiInputDriver {
@@ -415,15 +518,8 @@ impl InputDriver for EiInputDriver {
     ) -> BoxFuture<'_, ()> {
         let mods = modifiers.to_vec();
         Box::pin(async move {
-            self.move_abs_internal(x, y).await?;
-            self.with_modifiers(&mods, true).await?;
-            for _ in 0..count.max(1) {
-                self.button_event(button, true).await?;
-                self.button_event(button, false).await?;
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-            self.with_modifiers(&mods, false).await?;
-            Ok(())
+            self.click_with_mode(x, y, button, count, &mods, false)
+                .await
         })
     }
 
@@ -516,33 +612,7 @@ impl InputDriver for EiInputDriver {
 
     fn type_text(&self, text: &str) -> BoxFuture<'_, ()> {
         let owned = text.to_string();
-        Box::pin(async move {
-            for ch in owned.chars() {
-                let resolved = {
-                    let guard = self.state.lock().await;
-                    guard.keymap.resolve_char(ch)
-                };
-
-                if let Some(k) = resolved {
-                    if k.needs_altgr {
-                        self.send_key(EVDEV_RIGHTALT, true).await?;
-                    }
-                    if k.needs_shift {
-                        self.send_key(EVDEV_LEFTSHIFT, true).await?;
-                    }
-                    self.tap_evdev(k.evdev_code).await?;
-                    if k.needs_shift {
-                        self.send_key(EVDEV_LEFTSHIFT, false).await?;
-                    }
-                    if k.needs_altgr {
-                        self.send_key(EVDEV_RIGHTALT, false).await?;
-                    }
-                } else {
-                    self.type_unicode_hex(ch).await?;
-                }
-            }
-            Ok(())
-        })
+        Box::pin(async move { self.type_text_with_mode(&owned, false).await })
     }
 
     fn press_keys(&self, keys: &str, repeat: u32) -> BoxFuture<'_, ()> {

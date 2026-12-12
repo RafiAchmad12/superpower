@@ -125,8 +125,11 @@ async fn execute_step(
     match step.tool {
         BatchTool::Screenshot => {
             let args: ScreenshotParams = parse_args(step)?;
-            let (frame, summary) = server.exec_screenshot(args).await?;
-            Ok(StepOutcome::Image { summary, frame })
+            let (maybe_frame, summary) = server.exec_screenshot(args).await?;
+            match maybe_frame {
+                Some(frame) => Ok(StepOutcome::Image { summary, frame }),
+                None => Ok(StepOutcome::Message(summary)),
+            }
         }
         BatchTool::Zoom => {
             let args: ZoomParams = parse_args(step)?;

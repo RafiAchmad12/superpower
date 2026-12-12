@@ -54,14 +54,14 @@ pub fn render_som_overlay(img: &DynamicImage, elements: &[UiElement]) -> Dynamic
 /// Draws a pixel-coordinate ruler grid, top/left coordinate labels, and an optional
 /// live cursor crosshair onto an image (adapted from precision visual QA rulers).
 ///
-/// `origin_x` and `origin_y` specify the full-screen pixel origin of the image (0, 0 for
-/// full screenshots, or `region.x`/`region.y` for cropped/zoomed views). `scale` is the
-/// integer nearest-neighbor upscale factor applied to the image (`1` for unscaled).
+/// `origin_x` and `origin_y` specify the full-desktop pixel origin of the image (`0, 0` for
+/// full screenshots, or `region.x`/`region.y` for cropped/zoomed views). `coord_scale` is
+/// `rendered_px / desktop_px` (e.g. `2.0` for 2x zoom, `0.5` for 50% downscaled screenshot).
 pub fn render_ruler_overlay(
     img: &DynamicImage,
     origin_x: i32,
     origin_y: i32,
-    scale: u8,
+    coord_scale: f64,
     cursor_full_px: Option<(f64, f64)>,
 ) -> DynamicImage {
     let mut canvas = img.to_rgba8();
@@ -71,11 +71,11 @@ pub fn render_ruler_overlay(
         return DynamicImage::ImageRgba8(canvas);
     }
 
-    let s = i32::from(scale.max(1));
-    let logical_w = w / s;
-    let major_step = if logical_w <= 480 {
+    let s = if coord_scale > 0.0 { coord_scale } else { 1.0 };
+    let desktop_w = (f64::from(w) / s).round() as i32;
+    let major_step = if desktop_w <= 480 {
         50
-    } else if logical_w <= 1000 {
+    } else if desktop_w <= 1000 {
         100
     } else {
         200
@@ -84,9 +84,9 @@ pub fn render_ruler_overlay(
 
     // Subtle blended grid lines on major steps + crisp edge ticks on minor/major steps.
     let first_x = ((origin_x + minor_step - 1) / minor_step) * minor_step;
-    let end_x = origin_x + w / s;
+    let end_x = origin_x + desktop_w;
     for dx in (first_x..end_x).step_by(minor_step as usize) {
-        let px = (dx - origin_x) * s;
+        let px = (f64::from(dx - origin_x) * s).round() as i32;
         if px <= 0 || px >= w {
             continue;
         }
@@ -106,9 +106,9 @@ pub fn render_ruler_overlay(
     }
 
     let first_y = ((origin_y + minor_step - 1) / minor_step) * minor_step;
-    let end_y = origin_y + h / s;
+    let end_y = origin_y + (f64::from(h) / s).round() as i32;
     for dy in (first_y..end_y).step_by(minor_step as usize) {
-        let py = (dy - origin_y) * s;
+        let py = (f64::from(dy - origin_y) * s).round() as i32;
         if py <= 0 || py >= h {
             continue;
         }
@@ -129,8 +129,8 @@ pub fn render_ruler_overlay(
 
     // Live cursor crosshair + coordinate badge if cursor lies within this view.
     if let Some((cx_full, cy_full)) = cursor_full_px {
-        let lx = ((cx_full - f64::from(origin_x)) * f64::from(s)).round() as i32;
-        let ly = ((cy_full - f64::from(origin_y)) * f64::from(s)).round() as i32;
+        let lx = ((cx_full - f64::from(origin_x)) * s).round() as i32;
+        let ly = ((cy_full - f64::from(origin_y)) * s).round() as i32;
         if lx >= 0 && lx < w && ly >= 0 && ly < h {
             let cross_col = Rgba([255, 60, 120, 255]);
             for d in -14..=14 {
@@ -370,11 +370,19 @@ mod tests {
     fn draws_ruler_ticks_and_cursor_crosshair() {
         let base =
             DynamicImage::ImageRgba8(RgbaImage::from_pixel(300, 200, Rgba([20, 20, 20, 255])));
-        let out = render_ruler_overlay(&base, 100, 50, 1, Some((250.0, 150.0)));
+        let out = render_ruler_overlay(&base, 100, 50, 1.0, Some((250.0, 150.0)));
         let rgba = out.to_rgba8();
         // Cursor at (250, 150) with origin (100, 50) maps to local (150, 100).
         assert_eq!(*rgba.get_pixel(150, 100), Rgba([255, 60, 120, 255]));
         // Top ruler major tick at local x = 100 (desktop x = 200).
         assert_eq!(*rgba.get_pixel(100, 0), Rgba([255, 220, 60, 255]));
+
+        // Downscaled (0.5x): 200px desktop coordinate lands at x=100 in rendered image.
+        let down =
+            DynamicImage::ImageRgba8(RgbaImage::from_pixel(400, 200, Rgba([20, 20, 20, 255])));
+        let out_down = render_ruler_overlay(&down, 0, 0, 0.5, Some((400.0, 200.0)));
+        let rgba_down = out_down.to_rgba8();
+        assert_eq!(*rgba_down.get_pixel(200, 100), Rgba([255, 60, 120, 255]));
+        assert_eq!(*rgba_down.get_pixel(100, 0), Rgba([255, 220, 60, 255]));
     }
 }

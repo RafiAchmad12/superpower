@@ -13,8 +13,12 @@ pub struct ScreenshotParams {
     pub format: Option<ImageFormat>,
     /// Overlay Set-of-Mark numbered bounding boxes on interactive AT-SPI2 elements (defaults to false).
     pub annotate: Option<bool>,
-    /// Overlay pixel coordinate ruler grid and live cursor crosshair (defaults to false).
+    /// Overlay pixel coordinate ruler grid and live cursor crosshair (defaults to policy.default_ruler).
     pub ruler: Option<bool>,
+    /// Optional max width in pixels for token savings (e.g. 1280 or 960; 0 = native resolution).
+    pub max_width: Option<u32>,
+    /// Skip returning base64 image bytes if screen pixels did not change since last screenshot.
+    pub skip_if_unchanged: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -49,6 +53,8 @@ pub struct ClickParams {
     pub modifiers: Option<Vec<KeyModifier>>,
     /// Verify that screen pixels changed after clicking (returns an error if UI did not respond).
     pub verify_changed: Option<bool>,
+    /// Use smooth human-like cursor interpolation instead of instant jump (defaults to policy.default_human_like).
+    pub human_like: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -57,6 +63,8 @@ pub struct MovePointerParams {
     pub x: f64,
     /// Screenshot pixel row.
     pub y: f64,
+    /// Use smooth human-like cursor interpolation (defaults to policy.default_human_like).
+    pub human_like: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -99,6 +107,8 @@ pub struct TypeTextParams {
     pub target_window: Option<u64>,
     /// Verify that screen pixels changed after typing (returns an error if UI did not respond).
     pub verify_changed: Option<bool>,
+    /// Use natural human-like keystroke cadence (defaults to policy.default_human_like).
+    pub human_like: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -119,6 +129,14 @@ pub struct HoldKeysParams {
     pub keys: String,
     /// Duration in seconds (0-10).
     pub seconds: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema, Default)]
+pub struct ListApplicationsParams {
+    /// Optional case-insensitive substring filter on app name or desktop ID.
+    pub query: Option<String>,
+    /// Return compact one-line-per-app format instead of JSON (saves tokens; defaults to false).
+    pub compact: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -207,6 +225,8 @@ pub struct FindTextParams {
     pub window: Option<u64>,
     /// Optional explicit pixel region to restrict OCR to.
     pub region: Option<Rect>,
+    /// Return compact one-line-per-match format instead of JSON (saves tokens; defaults to false).
+    pub compact: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema, PartialEq, Eq)]

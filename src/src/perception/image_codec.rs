@@ -54,6 +54,21 @@ pub fn upscale_nearest(img: &DynamicImage, scale: u8) -> DynamicImage {
     )
 }
 
+/// Downscales an image proportionally so its width does not exceed `max_width` (for token savings),
+/// returning the resized image and the coordinate scale ratio (`new_width / orig_width`).
+pub fn downscale_to_max_width(img: &DynamicImage, max_width: u32) -> (DynamicImage, f64) {
+    let orig_w = img.width();
+    let orig_h = img.height();
+    if max_width == 0 || orig_w <= max_width || orig_w == 0 || orig_h == 0 {
+        return (img.clone(), 1.0);
+    }
+    let ratio = f64::from(max_width) / f64::from(orig_w);
+    let new_h = ((f64::from(orig_h) * ratio).round() as u32).max(1);
+    let resized = img.resize_exact(max_width, new_h, image::imageops::FilterType::Triangle);
+    let actual_w = resized.width();
+    (resized, f64::from(actual_w) / f64::from(orig_w))
+}
+
 /// Encodes a `DynamicImage` into JPEG, PNG, or lossless/fast WebP bytes.
 pub fn encode_image(
     img: &DynamicImage,
@@ -217,5 +232,18 @@ mod tests {
         assert_eq!(zoomed.width(), 30);
         assert_eq!(zoomed.height(), 24);
         assert_eq!(upscale_nearest(&img, 9).width(), 40);
+    }
+
+    #[test]
+    fn downscales_to_max_width_preserving_ratio() {
+        let img = sample_image(1920, 1080);
+        let (small, ratio) = downscale_to_max_width(&img, 960);
+        assert_eq!(small.width(), 960);
+        assert_eq!(small.height(), 540);
+        assert!((ratio - 0.5).abs() < 1e-6);
+
+        let (same, r_same) = downscale_to_max_width(&img, 0);
+        assert_eq!(same.width(), 1920);
+        assert!((r_same - 1.0).abs() < 1e-6);
     }
 }

@@ -18,11 +18,17 @@ fn temp_config_home(label: &str) -> PathBuf {
     dir
 }
 
-fn run_mcp_session(xdg_config_home: &PathBuf, requests: &[&str]) -> Vec<Value> {
+fn run_mcp_session_args(
+    xdg_config_home: &PathBuf,
+    extra_args: &[&str],
+    requests: &[&str],
+) -> Vec<Value> {
     let bin = env!("CARGO_BIN_EXE_superpower-mcp");
     let mut child = Command::new(bin)
         .arg("serve")
+        .args(extra_args)
         .env("XDG_CONFIG_HOME", xdg_config_home)
+        .env("SUPERPOWER_NO_STATUS_BAR", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -50,6 +56,10 @@ fn run_mcp_session(xdg_config_home: &PathBuf, requests: &[&str]) -> Vec<Value> {
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str::<Value>(l).expect("every stdout line must be valid JSON"))
         .collect()
+}
+
+fn run_mcp_session(xdg_config_home: &PathBuf, requests: &[&str]) -> Vec<Value> {
+    run_mcp_session_args(xdg_config_home, &[], requests)
 }
 
 #[test]

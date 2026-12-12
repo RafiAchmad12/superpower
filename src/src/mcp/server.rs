@@ -1,6 +1,8 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use clap::ValueEnum;
 use rmcp::{
     ErrorData, ServerHandler,
     handler::server::{
@@ -29,18 +31,20 @@ use crate::{
         batch::run_actions,
         schema::{
             ActionsParams, ClickElementParams, ClickParams, DragParams, FindElementsParams,
-            FindTextParams, GetUiTreeParams, HoldKeysParams, MouseButtonParams, MovePointerParams,
-            OpenApplicationParams, OpenParams, PressKeysParams, ScreenshotParams, ScrollParams,
-            SetClipboardParams, SetWindowFrameParams, TypeIntoParams, TypeTextParams,
-            WaitCondition, WaitForParams, WindowIdParams, ZoomParams,
+            FindTextParams, GetUiTreeParams, HoldKeysParams, ListApplicationsParams,
+            MouseButtonParams, MovePointerParams, OpenApplicationParams, OpenParams,
+            PressKeysParams, ScreenshotParams, ScrollParams, SetClipboardParams,
+            SetWindowFrameParams, TypeIntoParams, TypeTextParams, WaitCondition, WaitForParams,
+            WindowIdParams, ZoomParams,
         },
     },
     perception::{
         atspi_tree::format_ui_tree,
-        image_codec::upscale_nearest,
+        image_codec::{downscale_to_max_width, upscale_nearest},
         ocr::{OcrMatch, find_text_in_image},
         som_overlay::{render_ruler_overlay, render_som_overlay},
     },
+    status::StatusTracker,
 };
 
 const SERVER_INSTRUCTIONS: &str = "\
@@ -66,20 +70,88 @@ pub struct HealthStatus {
     pub capabilities_pending: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, ValueEnum, PartialEq, Eq)]
+pub enum ServerProfile {
+    /// Full 29-tool surface.
+    #[default]
+    Full,
+    /// Low-token 11-tool core profile optimized for small/distilled local LLMs.
+    Compact,
+}
+
+const COMPACT_TOOLS: &[&str] = &[
+    "health_check",
+    "screenshot",
+    "zoom",
+    "click",
+    "type_text",
+    "press_keys",
+    "scroll",
+    "open_application",
+    "find_text",
+    "get_ui_tree",
+    "actions",
+];
+
+struct ToolActivityGuard {
+    status: Arc<StatusTracker>,
+    label: String,
+}
+
+impl ToolActivityGuard {
+    fn start(status: &Arc<StatusTracker>, label: impl Into<String>) -> Self {
+        let label = label.into();
+        status.begin_tool(&label);
+        Self {
+            status: Arc::clone(status),
+            label,
+        }
+    }
+}
+
+impl Drop for ToolActivityGuard {
+    fn drop(&mut self) {
+        self.status.end_tool(&self.label);
+    }
+}
+
 #[derive(Clone)]
 pub struct SuperpowerServer {
     paths: AppPaths,
     backend: UbuntuBackend,
+    status: Arc<StatusTracker>,
     tool_router: ToolRouter<Self>,
 }
 
 impl SuperpowerServer {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(paths: AppPaths) -> Self {
+        Self::with_options(paths, ServerProfile::Full, false)
+    }
+
+    pub fn with_options(paths: AppPaths, profile: ServerProfile, spawn_status_bar: bool) -> Self {
         let backend = UbuntuBackend::new(paths.clone());
+        let status = Arc::new(StatusTracker::new(paths.clone()));
+        if spawn_status_bar {
+            status.maybe_spawn_bar(backend.policy().show_status_bar);
+        }
+        let mut tool_router = Self::tool_router();
+        if profile == ServerProfile::Compact {
+            let names: Vec<String> = tool_router
+                .list_all()
+                .into_iter()
+                .map(|t| t.name.to_string())
+                .filter(|n| !COMPACT_TOOLS.contains(&n.as_str()))
+                .collect();
+            for name in names {
+                tool_router.remove_route(&name);
+            }
+        }
         Self {
             paths,
             backend,
-            tool_router: Self::tool_router(),
+            status,
+            tool_router,
         }
     }
 
@@ -105,16 +177,32 @@ impl SuperpowerServer {
     pub(crate) async fn exec_screenshot(
         &self,
         params: ScreenshotParams,
-    ) -> Result<(CapturedFrame, String), ErrorData> {
+    ) -> Result<(Option<CapturedFrame>, String), ErrorData> {
+        let _activity = ToolActivityGuard::start(&self.status, "screenshot");
         if let Some(delay) = params.delay {
             tokio::time::sleep(Duration::from_secs_f64(delay.clamp(0.0, 30.0))).await;
         }
         let (capture, _) = self.backend.ensure_session().await?;
+        let policy = self.backend.policy();
         let fmt = params.format.unwrap_or(ImageFormat::Jpeg);
         let draw_som = params.annotate.unwrap_or(false);
-        let draw_ruler = params.ruler.unwrap_or(false);
+        let draw_ruler = params.ruler.unwrap_or(policy.default_ruler);
+        let max_width = if params.region.is_some() {
+            params.max_width.unwrap_or(0)
+        } else {
+            params
+                .max_width
+                .unwrap_or(policy.default_max_width.unwrap_or(0))
+        };
 
-        if draw_som || draw_ruler {
+        if params.skip_if_unchanged.unwrap_or(false) {
+            let prev = capture.last_returned_hash();
+            if prev != 0 && capture.capture_frame_hash().await? == prev {
+                return Ok((None, "Screen unchanged (same frame hash)".to_string()));
+            }
+        }
+
+        if draw_som || draw_ruler || max_width > 0 {
             let elements = if draw_som {
                 self.backend
                     .inspector()
@@ -147,8 +235,15 @@ impl SuperpowerServer {
                     } else {
                         img.clone()
                     };
+                    let mut coord_scale = 1.0;
+                    if max_width > 0 {
+                        let (resized, ratio) = downscale_to_max_width(&out, max_width);
+                        out = resized;
+                        coord_scale = ratio;
+                    }
                     if draw_ruler {
-                        out = render_ruler_overlay(&out, origin_x, origin_y, 1, cursor_px);
+                        out =
+                            render_ruler_overlay(&out, origin_x, origin_y, coord_scale, cursor_px);
                     }
                     out
                 })
@@ -157,11 +252,11 @@ impl SuperpowerServer {
                 format_ui_tree(&elements)
             } else {
                 format!(
-                    "{}x{} ({}, ruler=true)",
+                    "{}x{} ({}, ruler={draw_ruler})",
                     frame.width, frame.height, frame.source
                 )
             };
-            return Ok((frame, summary));
+            return Ok((Some(frame), summary));
         }
 
         let frame = match params.region {
@@ -169,14 +264,21 @@ impl SuperpowerServer {
             None => capture.capture_full(fmt).await?,
         };
         let summary = format!("{}x{} ({})", frame.width, frame.height, frame.source);
-        Ok((frame, summary))
+        Ok((Some(frame), summary))
     }
 
     pub(crate) async fn exec_zoom(&self, params: ZoomParams) -> Result<CapturedFrame, ErrorData> {
+        let _activity = ToolActivityGuard::start(
+            &self.status,
+            format!(
+                "zoom({}, {}, {}x{})",
+                params.x, params.y, params.width, params.height
+            ),
+        );
         let (capture, _) = self.backend.ensure_session().await?;
         let fmt = params.format.unwrap_or(ImageFormat::Png);
         let scale = params.scale.unwrap_or(1).clamp(1, 4);
-        let draw_ruler = params.ruler.unwrap_or(false);
+        let draw_ruler = params.ruler.unwrap_or(self.backend.policy().default_ruler);
         let region = Rect {
             x: params.x,
             y: params.y,
@@ -195,7 +297,13 @@ impl SuperpowerServer {
                 .capture_with_overlay(Some(region), fmt, move |img| {
                     let scaled = upscale_nearest(img, scale);
                     if draw_ruler {
-                        render_ruler_overlay(&scaled, origin_x, origin_y, scale, cursor_px)
+                        render_ruler_overlay(
+                            &scaled,
+                            origin_x,
+                            origin_y,
+                            f64::from(scale),
+                            cursor_px,
+                        )
                     } else {
                         scaled
                     }
@@ -243,6 +351,10 @@ impl SuperpowerServer {
     }
 
     pub(crate) async fn exec_click(&self, params: ClickParams) -> Result<String, ErrorData> {
+        let _activity = ToolActivityGuard::start(
+            &self.status,
+            format!("click({}, {})", params.x.round(), params.y.round()),
+        );
         self.backend.guard_mutation().await?;
         let before = self.snapshot_hash_if(params.verify_changed).await;
         let (_, input) = self.backend.ensure_session().await?;
@@ -250,7 +362,12 @@ impl SuperpowerServer {
         let button = params.button.unwrap_or(MouseButton::Left);
         let count = params.count.unwrap_or(1).clamp(1, 3);
         let mods = params.modifiers.unwrap_or_default();
-        input.click(lx, ly, button, count, &mods).await?;
+        let human_like = params
+            .human_like
+            .unwrap_or(self.backend.policy().default_human_like);
+        input
+            .click_with_mode(lx, ly, button, count, &mods, human_like)
+            .await?;
         let verified = self
             .verify_changed_if(before, &format!("click({}, {})", params.x, params.y))
             .await?;
@@ -268,10 +385,21 @@ impl SuperpowerServer {
         &self,
         params: MovePointerParams,
     ) -> Result<String, ErrorData> {
+        let _activity = ToolActivityGuard::start(
+            &self.status,
+            format!("move_pointer({}, {})", params.x.round(), params.y.round()),
+        );
         self.backend.guard_mutation().await?;
         let (_, input) = self.backend.ensure_session().await?;
         let (lx, ly) = self.backend.screenshot_to_logical(params.x, params.y).await;
-        input.move_pointer(lx, ly).await?;
+        let human_like = params
+            .human_like
+            .unwrap_or(self.backend.policy().default_human_like);
+        if human_like {
+            input.move_pointer_human(lx, ly).await?;
+        } else {
+            input.move_pointer(lx, ly).await?;
+        }
         Ok(format!("Moved pointer to ({}, {})", params.x, params.y))
     }
 
@@ -342,6 +470,7 @@ impl SuperpowerServer {
     }
 
     pub(crate) async fn exec_type_text(&self, params: TypeTextParams) -> Result<String, ErrorData> {
+        let _activity = ToolActivityGuard::start(&self.status, "type_text");
         self.backend.guard_mutation().await?;
         if let Some(win_id) = params.target_window {
             self.backend.windows().ensure_focused(win_id).await?;
@@ -349,7 +478,10 @@ impl SuperpowerServer {
         self.backend.guard_focused_window().await?;
         let before = self.snapshot_hash_if(params.verify_changed).await;
         let (_, input) = self.backend.ensure_session().await?;
-        input.type_text(&params.text).await?;
+        let human_like = params
+            .human_like
+            .unwrap_or(self.backend.policy().default_human_like);
+        input.type_text_with_mode(&params.text, human_like).await?;
         if self.verify_changed_if(before, "type_text").await? == Some(true) {
             Ok("Typed text [verified changed]".to_string())
         } else {
@@ -361,6 +493,8 @@ impl SuperpowerServer {
         &self,
         params: PressKeysParams,
     ) -> Result<String, ErrorData> {
+        let _activity =
+            ToolActivityGuard::start(&self.status, format!("press_keys({})", params.keys));
         self.backend.guard_mutation().await?;
         if let Some(win_id) = params.target_window {
             self.backend.windows().ensure_focused(win_id).await?;
@@ -614,6 +748,7 @@ impl SuperpowerServer {
                             query: query.clone(),
                             window: params.window,
                             region: None,
+                            compact: None,
                         })
                         .await
                         && !matches.is_empty()
@@ -795,15 +930,18 @@ impl SuperpowerServer {
 
     #[tool(
         name = "screenshot",
-        description = "Capture the full desktop or a cropped region, optionally with Set-of-Mark element numbering (annotate=true)."
+        description = "Capture the full desktop or a cropped region, with pixel ruler (default on), optional SoM (annotate=true), max_width scaling, and skip_if_unchanged."
     )]
     async fn screenshot(
         &self,
         Parameters(params): Parameters<ScreenshotParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let annotate = params.annotate.unwrap_or(false);
-        let (frame, summary) = self.exec_screenshot(params).await?;
-        Ok(Self::frame_to_result(frame, annotate.then_some(summary)))
+        let (maybe_frame, summary) = self.exec_screenshot(params).await?;
+        match maybe_frame {
+            Some(frame) => Ok(Self::frame_to_result(frame, annotate.then_some(summary))),
+            None => Ok(CallToolResult::success(vec![ContentBlock::text(summary)])),
+        }
     }
 
     #[tool(
@@ -947,15 +1085,34 @@ impl SuperpowerServer {
 
     #[tool(
         name = "list_applications",
-        description = "List installed desktop applications by name and desktop ID."
+        description = "List installed desktop applications by name and desktop ID (supports query filter and compact mode)."
     )]
-    async fn list_applications(&self) -> Result<CallToolResult, ErrorData> {
+    async fn list_applications(
+        &self,
+        Parameters(params): Parameters<ListApplicationsParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let query_lower = params.query.as_deref().map(str::to_lowercase);
         let apps: Vec<AppInfo> = tokio::task::spawn_blocking(scan_applications)
             .await
             .map_err(|e| ErrorData::internal_error(format!("app scan panicked: {e}"), None))?
             .iter()
+            .filter(|a| match &query_lower {
+                Some(q) if !q.is_empty() => {
+                    a.id.to_lowercase().contains(q) || a.name.to_lowercase().contains(q)
+                }
+                _ => true,
+            })
             .map(AppInfo::from)
             .collect();
+        if params.compact.unwrap_or(false) {
+            let lines: Vec<String> = apps
+                .iter()
+                .map(|a| format!("{} [{}]", a.name, a.id))
+                .collect();
+            return Ok(CallToolResult::success(vec![ContentBlock::text(
+                lines.join("\n"),
+            )]));
+        }
         let json = serde_json::to_string(&apps)
             .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
         Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
@@ -1195,7 +1352,30 @@ impl SuperpowerServer {
         &self,
         Parameters(params): Parameters<FindTextParams>,
     ) -> Result<CallToolResult, ErrorData> {
+        let compact = params.compact.unwrap_or(false);
         let matches = self.exec_find_text(params).await?;
+        if compact {
+            let lines: Vec<String> = matches
+                .iter()
+                .enumerate()
+                .map(|(i, m)| {
+                    format!(
+                        "{}. {:?} @({:.0}, {:.0}) [{}%]",
+                        i + 1,
+                        m.text,
+                        m.center_x,
+                        m.center_y,
+                        m.confidence.round()
+                    )
+                })
+                .collect();
+            let text = if lines.is_empty() {
+                "No OCR text matches found".to_string()
+            } else {
+                lines.join("\n")
+            };
+            return Ok(CallToolResult::success(vec![ContentBlock::text(text)]));
+        }
         let json = serde_json::to_string(&matches)
             .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
         Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
@@ -1221,6 +1401,10 @@ impl SuperpowerServer {
         &self,
         Parameters(params): Parameters<ActionsParams>,
     ) -> Result<CallToolResult, ErrorData> {
+        let _activity = ToolActivityGuard::start(
+            &self.status,
+            format!("actions ({} steps)", params.steps.len()),
+        );
         run_actions(self, params).await
     }
 }
@@ -1295,5 +1479,19 @@ mod tests {
                 "missing tool route {tool_name}"
             );
         }
+    }
+
+    #[test]
+    fn compact_profile_keeps_only_core_tools() {
+        let server = SuperpowerServer::with_options(
+            AppPaths::from_base_dir(&PathBuf::from("/tmp")),
+            ServerProfile::Compact,
+            false,
+        );
+        assert_eq!(server.tool_router.list_all().len(), COMPACT_TOOLS.len());
+        assert!(server.tool_router.has_route("screenshot"));
+        assert!(server.tool_router.has_route("actions"));
+        assert!(!server.tool_router.has_route("mouse_down"));
+        assert!(!server.tool_router.has_route("hold_keys"));
     }
 }
