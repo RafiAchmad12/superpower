@@ -4,8 +4,12 @@ use tokio::sync::Mutex;
 
 use crate::{
     backend::{
-        capture::PortalScreenCapture, ei_input::EiInputDriver,
-        portal_session::establish_portal_session, traits::BackendError,
+        capture::PortalScreenCapture,
+        clipboard::DesktopClipboard,
+        ei_input::EiInputDriver,
+        portal_session::establish_portal_session,
+        traits::{BackendError, InputDriver},
+        windows_gnome::UbuntuWindowManager,
     },
     config::AppPaths,
 };
@@ -15,11 +19,14 @@ struct ActiveSession {
     input: Arc<EiInputDriver>,
 }
 
-/// Coordinates lazy 1-time portal initialization and provides capture + input drivers.
+/// Coordinates lazy 1-time portal initialization and provides capture, input,
+/// window management, and clipboard drivers.
 #[derive(Clone)]
 pub struct UbuntuBackend {
     paths: AppPaths,
     session: Arc<Mutex<Option<ActiveSession>>>,
+    clipboard: Arc<DesktopClipboard>,
+    windows: Arc<UbuntuWindowManager>,
 }
 
 impl UbuntuBackend {
@@ -27,6 +34,8 @@ impl UbuntuBackend {
         Self {
             paths,
             session: Arc::new(Mutex::new(None)),
+            clipboard: Arc::new(DesktopClipboard::new()),
+            windows: Arc::new(UbuntuWindowManager::new()),
         }
     }
 
@@ -56,12 +65,27 @@ impl UbuntuBackend {
             );
         }
 
+        if let Some((cb_proxy, shared_session)) = handles.clipboard {
+            self.clipboard.attach_portal(cb_proxy, shared_session).await;
+        }
+
         let input = Arc::new(EiInputDriver::connect(handles.eis_fd).await?);
+        let dyn_input: Arc<dyn InputDriver> = input.clone();
+        self.windows.attach_input(dyn_input).await;
+
         *guard = Some(ActiveSession {
             capture: Arc::clone(&capture),
             input: Arc::clone(&input),
         });
         Ok((capture, input))
+    }
+
+    pub fn clipboard(&self) -> &Arc<DesktopClipboard> {
+        &self.clipboard
+    }
+
+    pub fn windows(&self) -> &Arc<UbuntuWindowManager> {
+        &self.windows
     }
 
     pub async fn is_connected(&self) -> bool {

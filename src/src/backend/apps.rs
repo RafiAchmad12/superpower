@@ -1,0 +1,328 @@
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    process::Stdio,
+};
+
+use tokio::process::Command;
+
+use crate::backend::traits::{AppInfo, BackendError};
+
+/// Parsed XDG `.desktop` application entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopApp {
+    pub id: String,
+    pub name: String,
+    pub exec: String,
+    pub path: PathBuf,
+}
+
+impl From<&DesktopApp> for AppInfo {
+    fn from(app: &DesktopApp) -> Self {
+        Self {
+            id: app.id.clone(),
+            name: app.name.clone(),
+        }
+    }
+}
+
+/// Scans standard XDG application directories for visible desktop apps.
+pub fn scan_applications() -> Vec<DesktopApp> {
+    let dirs = application_dirs();
+    // Iterate lowest-precedence -> highest-precedence so user overrides system entries.
+    let mut by_id: BTreeMap<String, Option<DesktopApp>> = BTreeMap::new();
+
+    for dir in dirs.into_iter().rev() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
+                continue;
+            }
+            let Some(id) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let Ok(contents) = fs::read_to_string(&path) else {
+                continue;
+            };
+            // Hidden=true in user override masks system entry.
+            let parsed = parse_desktop_entry(&id, &path, &contents);
+            by_id.insert(id, parsed);
+        }
+    }
+
+    let mut apps: Vec<DesktopApp> = by_id.into_values().flatten().collect();
+    apps.sort_by_key(|a| a.name.to_lowercase());
+    apps
+}
+
+/// Finds a matching application by exact ID, exact name, or case-insensitive substring.
+pub fn find_application<'a>(apps: &'a [DesktopApp], query: &str) -> Option<&'a DesktopApp> {
+    let q = query.trim();
+    if q.is_empty() {
+        return None;
+    }
+    let q_no_ext = q.strip_suffix(".desktop").unwrap_or(q);
+    let q_lower = q_no_ext.to_lowercase();
+
+    apps.iter()
+        .find(|a| a.id == q_no_ext)
+        .or_else(|| apps.iter().find(|a| a.id.to_lowercase() == q_lower))
+        .or_else(|| apps.iter().find(|a| a.name.to_lowercase() == q_lower))
+        .or_else(|| {
+            apps.iter().find(|a| {
+                a.id.to_lowercase().contains(&q_lower) || a.name.to_lowercase().contains(&q_lower)
+            })
+        })
+}
+
+/// Launches a `.desktop` entry detached on the desktop session.
+pub async fn launch_application(app: &DesktopApp) -> Result<(), BackendError> {
+    if command_succeeds("gio", &["launch".into(), app.path.display().to_string()]).await {
+        return Ok(());
+    }
+    if command_succeeds("gtk-launch", std::slice::from_ref(&app.id)).await {
+        return Ok(());
+    }
+
+    let cleaned = strip_desktop_field_codes(&app.exec);
+    if cleaned.is_empty() {
+        return Err(BackendError::Unavailable(format!(
+            "cannot launch '{}' ({})",
+            app.name, app.id
+        )));
+    }
+
+    Command::new("sh")
+        .arg("-c")
+        .arg(&cleaned)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| BackendError::Unavailable(format!("launching {}: {e}", app.id)))?;
+
+    Ok(())
+}
+
+/// Opens a file path, `~/...` path, directory, or URL with its default handler.
+pub async fn open_target(target: &str) -> Result<String, BackendError> {
+    let expanded = expand_tilde(target.trim())?;
+    if expanded.is_empty() {
+        return Err(BackendError::InvalidTarget("target cannot be empty".into()));
+    }
+
+    if command_succeeds("gio", &["open".into(), expanded.clone()]).await {
+        return Ok(expanded);
+    }
+    if command_succeeds("xdg-open", std::slice::from_ref(&expanded)).await {
+        return Ok(expanded);
+    }
+
+    Err(BackendError::Unavailable(format!(
+        "failed to open '{expanded}' via gio or xdg-open"
+    )))
+}
+
+async fn command_succeeds(bin: &str, args: &[String]) -> bool {
+    let Ok(mut child) = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+
+    match child.wait().await {
+        Ok(status) => status.success(),
+        Err(_) => false,
+    }
+}
+
+fn application_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        let h = PathBuf::from(&home);
+        dirs.push(h.join(".local/share/applications"));
+        dirs.push(h.join(".local/share/flatpak/exports/share/applications"));
+    }
+
+    if let Ok(data_dirs) = std::env::var("XDG_DATA_DIRS") {
+        for base in data_dirs.split(':').filter(|s| !s.is_empty()) {
+            dirs.push(PathBuf::from(base).join("applications"));
+        }
+    } else {
+        dirs.push(PathBuf::from("/usr/local/share/applications"));
+        dirs.push(PathBuf::from("/usr/share/applications"));
+    }
+
+    dirs.push(PathBuf::from("/var/lib/flatpak/exports/share/applications"));
+    dirs.push(PathBuf::from("/var/lib/snapd/desktop/applications"));
+    dirs
+}
+
+/// Parses `[Desktop Entry]` section, returning `None` if hidden/non-app.
+pub fn parse_desktop_entry(id: &str, path: &Path, raw: &str) -> Option<DesktopApp> {
+    let mut in_entry = false;
+    let mut entry_type = None;
+    let mut name = None;
+    let mut exec = None;
+    let mut no_display = false;
+    let mut hidden = false;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_entry = trimmed == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        match key {
+            "Type" => entry_type = Some(value),
+            "Name" => name = Some(value.to_string()),
+            "Exec" => exec = Some(value.to_string()),
+            "NoDisplay" => no_display = value.eq_ignore_ascii_case("true"),
+            "Hidden" => hidden = value.eq_ignore_ascii_case("true"),
+            _ => {}
+        }
+    }
+
+    if entry_type != Some("Application") || no_display || hidden {
+        return None;
+    }
+
+    Some(DesktopApp {
+        id: id.to_string(),
+        name: name?,
+        exec: exec.unwrap_or_default(),
+        path: path.to_path_buf(),
+    })
+}
+
+pub fn strip_desktop_field_codes(exec: &str) -> String {
+    let mut out = String::with_capacity(exec.len());
+    let mut chars = exec.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '%'
+            && let Some(&next) = chars.peek()
+        {
+            if next == '%' {
+                chars.next();
+                out.push('%');
+                continue;
+            }
+            if matches!(
+                next,
+                'f' | 'F' | 'u' | 'U' | 'd' | 'D' | 'n' | 'N' | 'i' | 'c' | 'k' | 'v' | 'm'
+            ) {
+                chars.next();
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub fn expand_tilde(target: &str) -> Result<String, BackendError> {
+    if target == "~" {
+        return std::env::var("HOME").map_err(|_| BackendError::Internal("HOME is not set".into()));
+    }
+    if let Some(rest) = target.strip_prefix("~/") {
+        let home =
+            std::env::var("HOME").map_err(|_| BackendError::Internal("HOME is not set".into()))?;
+        return Ok(format!("{home}/{rest}"));
+    }
+    Ok(target.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_valid_and_hidden_desktop_entries() {
+        let valid = "\
+[Desktop Entry]
+Type=Application
+Name=Google Chrome
+Exec=/usr/bin/google-chrome-stable %U
+NoDisplay=false
+
+[Desktop Action new-window]
+Name=New Window
+Exec=/usr/bin/google-chrome-stable --new-window
+";
+        let app = parse_desktop_entry(
+            "google-chrome",
+            Path::new("/usr/share/applications/google-chrome.desktop"),
+            valid,
+        )
+        .unwrap();
+        assert_eq!(app.name, "Google Chrome");
+        assert_eq!(
+            strip_desktop_field_codes(&app.exec),
+            "/usr/bin/google-chrome-stable"
+        );
+
+        let hidden = "\
+[Desktop Entry]
+Type=Application
+Name=Helper
+Exec=/usr/bin/helper
+NoDisplay=true
+";
+        assert!(parse_desktop_entry("helper", Path::new("/tmp/h.desktop"), hidden).is_none());
+    }
+
+    #[test]
+    fn finds_applications_by_id_or_name() {
+        let apps = vec![
+            DesktopApp {
+                id: "com.microsoft.VSCode".into(),
+                name: "Visual Studio Code".into(),
+                exec: "code %F".into(),
+                path: PathBuf::from("/usr/share/applications/com.microsoft.VSCode.desktop"),
+            },
+            DesktopApp {
+                id: "google-chrome".into(),
+                name: "Google Chrome".into(),
+                exec: "google-chrome %U".into(),
+                path: PathBuf::from("/usr/share/applications/google-chrome.desktop"),
+            },
+        ];
+
+        assert_eq!(
+            find_application(&apps, "google-chrome.desktop").unwrap().id,
+            "google-chrome"
+        );
+        assert_eq!(
+            find_application(&apps, "visual studio code").unwrap().id,
+            "com.microsoft.VSCode"
+        );
+        assert_eq!(
+            find_application(&apps, "chrome").unwrap().id,
+            "google-chrome"
+        );
+        assert!(find_application(&apps, "nonexistent").is_none());
+    }
+}

@@ -1,6 +1,9 @@
+pub mod apps;
 pub mod capture;
+pub mod clipboard;
 pub mod ei_input;
 pub mod keymap;
 pub mod portal_session;
 pub mod traits;
 pub mod ubuntu;
+pub mod windows_gnome;

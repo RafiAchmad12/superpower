@@ -14,13 +14,18 @@ use serde::Serialize;
 
 use crate::{
     backend::{
-        traits::{CapturedFrame, ImageFormat, InputDriver, MouseButton, Rect, ScreenCapture},
+        apps::{find_application, launch_application, open_target, scan_applications},
+        traits::{
+            AppInfo, CapturedFrame, Clipboard, ImageFormat, InputDriver, MouseButton, Rect,
+            ScreenCapture, WindowManager,
+        },
         ubuntu::UbuntuBackend,
     },
     config::AppPaths,
     mcp::schema::{
         ClickParams, DragParams, HoldKeysParams, MouseButtonParams, MovePointerParams,
-        PressKeysParams, ScreenshotParams, ScrollParams, TypeTextParams, ZoomParams,
+        OpenApplicationParams, OpenParams, PressKeysParams, ScreenshotParams, ScrollParams,
+        SetClipboardParams, SetWindowFrameParams, TypeTextParams, WindowIdParams, ZoomParams,
     },
 };
 
@@ -94,8 +99,7 @@ impl SuperpowerServer {
         let status = HealthStatus {
             server: env!("CARGO_PKG_NAME").to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
-            milestone: "Milestone 1 (Ubuntu portal persistence + capture + libei input)"
-                .to_string(),
+            milestone: "Milestone 2 (apps, windows & bidirectional clipboard)".to_string(),
             session_type: std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".into()),
             desktop: std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| "unknown".into()),
             config_dir: self.paths.config_dir.display().to_string(),
@@ -107,12 +111,14 @@ impl SuperpowerServer {
                 "ubuntu_portal_persistence".into(),
                 "screen_capture".into(),
                 "libei_input_driver".into(),
-            ],
-            capabilities_pending: vec![
                 "app_and_window_manager".into(),
                 "clipboard_read_write".into(),
+            ],
+            capabilities_pending: vec![
                 "atspi_semantic_tree".into(),
+                "focus_guards_and_som".into(),
                 "local_ocr_find_text".into(),
+                "smart_waits_and_batch_actions".into(),
             ],
         };
         Json(status)
@@ -340,6 +346,184 @@ impl SuperpowerServer {
             params.seconds.clamp(0.0, 10.0)
         ))]))
     }
+
+    #[tool(
+        name = "list_applications",
+        description = "List installed desktop applications by name and desktop ID."
+    )]
+    async fn list_applications(&self) -> Result<CallToolResult, ErrorData> {
+        let apps: Vec<AppInfo> = tokio::task::spawn_blocking(scan_applications)
+            .await
+            .map_err(|e| ErrorData::internal_error(format!("app scan panicked: {e}"), None))?
+            .iter()
+            .map(AppInfo::from)
+            .collect();
+        let json = serde_json::to_string(&apps)
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+    }
+
+    #[tool(
+        name = "open_application",
+        description = "Launch an installed application by name or desktop ID and optionally wait for its window."
+    )]
+    async fn open_application(
+        &self,
+        Parameters(params): Parameters<OpenApplicationParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let apps = tokio::task::spawn_blocking(scan_applications)
+            .await
+            .map_err(|e| ErrorData::internal_error(format!("app scan panicked: {e}"), None))?;
+        let app = find_application(&apps, &params.name).ok_or_else(|| {
+            ErrorData::invalid_params(format!("application '{}' not found", params.name), None)
+        })?;
+
+        let before_ids: std::collections::HashSet<u64> = self
+            .backend
+            .windows()
+            .list_windows()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|w| w.id)
+            .collect();
+
+        launch_application(app).await?;
+
+        let mut new_window = None;
+        if params.wait.unwrap_or(true) {
+            for _ in 0..15 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if let Ok(windows) = self.backend.windows().list_windows().await
+                    && let Some(found) = windows
+                        .into_iter()
+                        .find(|w| !before_ids.contains(&w.id) && !w.title.is_empty())
+                {
+                    new_window = Some(found);
+                    break;
+                }
+            }
+        }
+
+        let payload = serde_json::json!({
+            "launched": { "id": app.id, "name": app.name },
+            "window": new_window,
+        });
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            payload.to_string(),
+        )]))
+    }
+
+    #[tool(
+        name = "open",
+        description = "Open a file path, ~/... path, folder, or URL in its default application."
+    )]
+    async fn open(
+        &self,
+        Parameters(params): Parameters<OpenParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let opened = open_target(&params.target).await?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+            "Opened {opened}"
+        ))]))
+    }
+
+    #[tool(
+        name = "list_windows",
+        description = "List open desktop windows with numeric IDs, titles, app IDs, bounds, and focus state."
+    )]
+    async fn list_windows(&self) -> Result<CallToolResult, ErrorData> {
+        let windows = self.backend.windows().list_windows().await?;
+        let json = serde_json::to_string(&windows)
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+    }
+
+    #[tool(
+        name = "activate_window",
+        description = "Bring a window forward and focus it using its ID from list_windows."
+    )]
+    async fn activate_window(
+        &self,
+        Parameters(params): Parameters<WindowIdParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.backend
+            .windows()
+            .activate_window(params.window)
+            .await?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+            "Activated window {}",
+            params.window
+        ))]))
+    }
+
+    #[tool(
+        name = "set_window_frame",
+        description = "Move and resize a window in desktop pixels, returning the resulting frame."
+    )]
+    async fn set_window_frame(
+        &self,
+        Parameters(params): Parameters<SetWindowFrameParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let rect = self
+            .backend
+            .windows()
+            .set_window_frame(
+                params.window,
+                Rect {
+                    x: params.x,
+                    y: params.y,
+                    width: params.width,
+                    height: params.height,
+                },
+            )
+            .await?;
+        let json = serde_json::to_string(&rect)
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+    }
+
+    #[tool(
+        name = "close_window",
+        description = "Close a window by ID from list_windows."
+    )]
+    async fn close_window(
+        &self,
+        Parameters(params): Parameters<WindowIdParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        // Ensure input driver is available if AT-SPI fallback needs alt+F4.
+        let _ = self.backend.ensure_session().await;
+        self.backend.windows().close_window(params.window).await?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+            "Closed window {}",
+            params.window
+        ))]))
+    }
+
+    #[tool(
+        name = "get_clipboard",
+        description = "Read current text from the desktop clipboard."
+    )]
+    async fn get_clipboard(&self) -> Result<CallToolResult, ErrorData> {
+        let _ = self.backend.ensure_session().await;
+        let text = self.backend.clipboard().get_text().await?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+    }
+
+    #[tool(
+        name = "set_clipboard",
+        description = "Write text to the desktop clipboard (faster and cleaner than type_text for long/multi-line text)."
+    )]
+    async fn set_clipboard(
+        &self,
+        Parameters(params): Parameters<SetClipboardParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let _ = self.backend.ensure_session().await;
+        self.backend.clipboard().set_text(&params.text).await?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            "Clipboard updated",
+        )]))
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -369,7 +553,7 @@ mod tests {
     }
 
     #[test]
-    fn server_registers_all_milestone_1_tools() {
+    fn server_registers_all_milestone_2_tools() {
         let server = SuperpowerServer::new(AppPaths::from_base_dir(&PathBuf::from("/tmp")));
         let info = ServerHandler::get_info(&server);
         assert!(info.capabilities.tools.is_some());
@@ -389,6 +573,15 @@ mod tests {
             "type_text",
             "press_keys",
             "hold_keys",
+            "list_applications",
+            "open_application",
+            "open",
+            "list_windows",
+            "activate_window",
+            "set_window_frame",
+            "close_window",
+            "get_clipboard",
+            "set_clipboard",
         ] {
             assert!(
                 server.tool_router.has_route(tool_name),

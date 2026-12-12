@@ -1,7 +1,8 @@
-use std::os::fd::OwnedFd;
+use std::{os::fd::OwnedFd, sync::Arc};
 
 use ashpd::desktop::{
-    CreateSessionOptions, PersistMode,
+    CreateSessionOptions, PersistMode, Session,
+    clipboard::{Clipboard as PortalClipboard, RequestClipboardOptions},
     remote_desktop::{
         ConnectToEISOptions, DeviceType, RemoteDesktop, SelectDevicesOptions, StartOptions,
     },
@@ -15,12 +16,13 @@ use crate::{
     config::{AppPaths, PersistedState},
 };
 
-/// Active Ubuntu/GNOME XDG portal session holding EIS and PipeWire handles.
+/// Active Ubuntu/GNOME XDG portal session holding EIS, PipeWire, and optional Clipboard handles.
 pub struct PortalSessionHandles {
     pub eis_fd: OwnedFd,
     pub pipewire_fd: OwnedFd,
     pub stream: Option<Stream>,
     pub restored_from_token: bool,
+    pub clipboard: Option<(PortalClipboard, Arc<Session<RemoteDesktop>>)>,
 }
 
 /// Establishes a combined `RemoteDesktop` + `ScreenCast` portal session with
@@ -71,6 +73,23 @@ pub async fn establish_portal_session(
         .await
         .map_err(|e| BackendError::Unavailable(format!("portal SelectSources failed: {e}")))?;
 
+    let clipboard_proxy = match PortalClipboard::new().await {
+        Ok(cb) => match cb
+            .request(&session, RequestClipboardOptions::default())
+            .await
+        {
+            Ok(()) => Some(cb),
+            Err(err) => {
+                tracing::debug!(error = %err, "portal clipboard request not supported");
+                None
+            }
+        },
+        Err(err) => {
+            tracing::debug!(error = %err, "portal clipboard interface unavailable");
+            None
+        }
+    };
+
     let response = remote_desktop
         .start(&session, None, StartOptions::default())
         .await
@@ -91,6 +110,39 @@ pub async fn establish_portal_session(
         }
     }
 
+    let clipboard = if response.is_clipboard_enabled() {
+        let shared_session = Arc::new(session);
+        let cb_handle = clipboard_proxy.map(|cb| (cb, Arc::clone(&shared_session)));
+        let pipewire_fd = screencast
+            .open_pipe_wire_remote(&shared_session, OpenPipeWireRemoteOptions::default())
+            .await
+            .map_err(|e| BackendError::Unavailable(format!("OpenPipeWireRemote failed: {e}")))?;
+        let eis_fd = remote_desktop
+            .connect_to_eis(&shared_session, ConnectToEISOptions::default())
+            .await
+            .map_err(|e| {
+                BackendError::Unavailable(format!(
+                    "ConnectToEIS failed (compositor may lack libei support): {e}"
+                ))
+            })?;
+        let stream = response.streams().first().cloned();
+        tracing::info!(
+            had_prior_token,
+            clipboard_enabled = cb_handle.is_some(),
+            stream_node = stream.as_ref().map(|s| s.pipe_wire_node_id()),
+            "portal RemoteDesktop + ScreenCast session active"
+        );
+        return Ok(PortalSessionHandles {
+            eis_fd,
+            pipewire_fd,
+            stream,
+            restored_from_token: had_prior_token,
+            clipboard: cb_handle,
+        });
+    } else {
+        None
+    };
+
     let stream = response.streams().first().cloned();
     let pipewire_fd = screencast
         .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
@@ -108,6 +160,7 @@ pub async fn establish_portal_session(
 
     tracing::info!(
         had_prior_token,
+        clipboard_enabled = false,
         stream_node = stream.as_ref().map(|s| s.pipe_wire_node_id()),
         "portal RemoteDesktop + ScreenCast session active"
     );
@@ -117,5 +170,6 @@ pub async fn establish_portal_session(
         pipewire_fd,
         stream,
         restored_from_token: had_prior_token,
+        clipboard,
     })
 }

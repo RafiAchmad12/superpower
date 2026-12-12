@@ -102,3 +102,39 @@ pub struct HoldKeysParams {
     /// Duration in seconds (0-10).
     pub seconds: f64,
 }
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct OpenApplicationParams {
+    /// Application name or desktop ID (from `list_applications`).
+    pub name: String,
+    /// Wait briefly for the application's window to appear (defaults to true).
+    pub wait: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct OpenParams {
+    /// Absolute path, `~/...` path, directory, or URL.
+    pub target: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct WindowIdParams {
+    /// Numeric window ID from `list_windows`.
+    pub window: u64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SetWindowFrameParams {
+    /// Numeric window ID from `list_windows`.
+    pub window: u64,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SetClipboardParams {
+    /// Text to place on the desktop clipboard.
+    pub text: String,
+}
