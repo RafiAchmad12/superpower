@@ -103,6 +103,7 @@ fn run_doctor(paths: &AppPaths) -> Result<()> {
         "xdg-desktop-portal-gnome",
         "pipewire",
         "gst-launch-1.0",
+        "tesseract",
         "wl-copy",
         "wl-paste",
         "ydotool",

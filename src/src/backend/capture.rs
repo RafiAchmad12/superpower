@@ -99,6 +99,50 @@ impl PortalScreenCapture {
         })
     }
 
+    /// Returns a raw `DynamicImage` (optionally cropped) along with its desktop `(x, y)` offset.
+    pub async fn capture_raw(
+        &self,
+        region: Option<Rect>,
+    ) -> Result<(DynamicImage, i32, i32, u64), BackendError> {
+        let frame = self.acquire_frame().await?;
+        match region {
+            Some(r) => {
+                let cropped = crop_image(&frame.image, r)?;
+                Ok((cropped, r.x.max(0), r.y.max(0), frame.hash))
+            }
+            None => Ok((frame.image, 0, 0, frame.hash)),
+        }
+    }
+
+    /// Waits until consecutive frames remain unchanged for `stable_ms`, up to `timeout_ms`.
+    pub async fn wait_for_ui_idle(
+        &self,
+        timeout_ms: u64,
+        stable_ms: u64,
+    ) -> Result<bool, BackendError> {
+        let start = tokio::time::Instant::now();
+        let timeout = tokio::time::Duration::from_millis(timeout_ms.clamp(100, 30_000));
+        let stable_needed = tokio::time::Duration::from_millis(stable_ms.clamp(100, 5_000));
+
+        let mut last_hash = self.acquire_frame().await?.hash;
+        let mut unchanged_since = tokio::time::Instant::now();
+
+        loop {
+            if unchanged_since.elapsed() >= stable_needed {
+                return Ok(true);
+            }
+            if start.elapsed() >= timeout {
+                return Ok(false);
+            }
+            tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+            let current_hash = self.acquire_frame().await?.hash;
+            if current_hash != last_hash {
+                last_hash = current_hash;
+                unchanged_since = tokio::time::Instant::now();
+            }
+        }
+    }
+
     async fn acquire_frame(&self) -> Result<CachedFrame, BackendError> {
         if let Some(frame) = self.latest.read().await.clone()
             && frame.source == "pipewire-stream"

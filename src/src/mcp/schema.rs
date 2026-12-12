@@ -186,3 +186,98 @@ pub struct TypeIntoParams {
     /// Press Return/Enter after typing (defaults to false).
     pub submit: Option<bool>,
 }
+
+#[derive(Debug, Deserialize, JsonSchema, Default)]
+pub struct FindTextParams {
+    /// Text to locate visually via local OCR (case-insensitive substring or phrase).
+    pub query: String,
+    /// Optional window ID to restrict OCR to that window's bounds (faster & cleaner).
+    pub window: Option<u64>,
+    /// Optional explicit pixel region to restrict OCR to.
+    pub region: Option<Rect>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitCondition {
+    /// Wait until a window matching `value` (title or app_id substring) opens.
+    WindowOpen,
+    /// Wait until a window matching `value` (numeric ID or title substring) has focus.
+    WindowFocused,
+    /// Wait until an AT-SPI2 accessible element matching `value` appears.
+    ElementVisible,
+    /// Wait until OCR locates text matching `value` on screen.
+    TextVisible,
+    /// Wait until screen pixels stabilize (no visual changes for `stable_ms`).
+    UiIdle,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct WaitForParams {
+    /// Condition to wait for.
+    pub condition: WaitCondition,
+    /// Query/window matcher (required for all conditions except `ui_idle`).
+    pub value: Option<String>,
+    /// Optional window ID scope for `element_visible` or `text_visible`.
+    pub window: Option<u64>,
+    /// Maximum wait duration in milliseconds (defaults to 5000, max 30000).
+    pub timeout_ms: Option<u64>,
+    /// Stability duration in milliseconds for `ui_idle` (defaults to 400).
+    pub stable_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AssertWindowParams {
+    /// Window ID or title/app substring expected to be focused/open.
+    pub target: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SleepParams {
+    /// Milliseconds to pause between steps (0-10000).
+    pub ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchTool {
+    Screenshot,
+    Zoom,
+    Click,
+    MovePointer,
+    Drag,
+    MouseDown,
+    MouseUp,
+    Scroll,
+    TypeText,
+    PressKeys,
+    HoldKeys,
+    SetClipboard,
+    ActivateWindow,
+    ClickElement,
+    TypeInto,
+    FindText,
+    WaitFor,
+    AssertFocused,
+    AssertTextVisible,
+    AssertWindowOpen,
+    Sleep,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ActionStep {
+    /// Tool or assertion to execute.
+    pub tool: BatchTool,
+    /// Arguments matching that tool's own schema (omit for parameterless calls).
+    pub arguments: Option<serde_json::Value>,
+    /// Optional retries (0-3) if this step fails due to transient UI lag.
+    pub retries: Option<u8>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ActionsParams {
+    /// Ordered list of 1-50 UI steps or assertions to run in one round-trip.
+    pub steps: Vec<ActionStep>,
+    /// Stop immediately on first error or failed assertion (defaults to true).
+    pub stop_on_error: Option<bool>,
+}
