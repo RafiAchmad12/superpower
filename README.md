@@ -1,0 +1,79 @@
+# Superpower Desktop MCP (`superpower-mcp`)
+
+Cross-distro Wayland desktop automation MCP server built in **Rust**—designed for **Ubuntu GNOME Wayland** first with **1-time persistent permissions**, **AT-SPI2 semantic UI inspection**, **local OCR for custom-canvas apps** (Blender, CAD, editors, games), **smart waits**, and **token-efficient batching**.
+
+---
+
+## Key Advantages
+
+- **1-Time Persistent Permission (Ubuntu GNOME Wayland):** Uses `xdg-desktop-portal` (`RemoteDesktop` + `ScreenCast`) with `PersistMode::ExplicitlyRevoked` (`2`) and automatic `restore_token` rotation—approve once, then automate across restarts without repeated popups.
+- **Native `libei` Input (`reis` + `kbvm`):** Fast, rootless pointer/keyboard/scroll/drag injection with pure-Rust XKB keymap resolution.
+- **Semantic-First Perception (70–90% Fewer Vision Tokens):** Reads interactive AT-SPI2 UI trees (`get_ui_tree`, `find_elements`, `click_element`, `type_into`) with short `@eN` IDs before falling back to vision.
+- **Any Visual / Non-Accessible App:** Local OCR (`find_text` with dark-UI inversion & 2× upscaling) + `zoom` + Set-of-Mark overlays (`screenshot(annotate=true)`) + shortcuts handle Blender, Godot, Wine apps, and custom canvases.
+- **Focus Guards & Safety Policy:** Verifies `target_window` focus before typing, pauses when the user/compositor pauses EIS (`DevicePaused`), blocks password/polkit dialogs by default, and supports `read_only` mode via `~/.config/superpower-mcp/policy.json`.
+
+---
+
+## Ubuntu Quickstart
+
+### 1. Install Runtime Dependencies
+```bash
+sudo apt update
+sudo apt install -y \
+  xdg-desktop-portal-gnome \
+  pipewire \
+  gstreamer1.0-pipewire \
+  gstreamer1.0-plugins-base \
+  tesseract-ocr \
+  wl-clipboard
+```
+
+### 2. Build & Run 1-Click Setup
+```bash
+# Option A: Automated installer (builds release binary, installs to ~/.local/bin, runs setup)
+./packaging/install-ubuntu.sh
+
+# Option B: Manual build & setup
+cargo build --manifest-path src/Cargo.toml --release
+install -Dm755 src/target/release/superpower-mcp ~/.local/bin/superpower-mcp
+~/.local/bin/superpower-mcp setup --all-clients
+```
+
+`superpower-mcp setup` will:
+1. Initialize `~/.config/superpower-mcp/state.json` (`0600`) and `policy.json`.
+2. Prompt you **once** for Ubuntu RemoteDesktop + ScreenCast access and save the `restore_token`.
+3. Register `superpower-mcp` in Antigravity (`~/.gemini/config/mcp_config.json`), plus Claude Code (`~/.claude.json`) and Codex (`~/.codex/config.toml`) if present or `--all-clients` is passed.
+
+### 3. Verify Diagnostics
+```bash
+~/.local/bin/superpower-mcp doctor
+```
+
+---
+
+## MCP Tool Reference (29 Tools)
+
+| Category | Tools |
+| :--- | :--- |
+| **Diagnostics** | `health_check` |
+| **Visual Perception** | `screenshot` (`delay`, `region`, `format`, `annotate` SoM), `zoom`, `find_text` (local OCR) |
+| **Semantic UI (AT-SPI2)** | `get_ui_tree`, `find_elements`, `click_element`, `type_into` |
+| **Mouse & Pointer** | `click`, `move_pointer`, `drag`, `mouse_down`, `mouse_up`, `scroll`, `cursor_position` |
+| **Keyboard** | `type_text` (`target_window` guard), `press_keys` (`target_window` guard), `hold_keys` |
+| **Clipboard** | `get_clipboard`, `set_clipboard` |
+| **Apps & Windows** | `list_applications`, `open_application`, `open`, `list_windows`, `activate_window`, `set_window_frame`, `close_window` |
+| **Timing & Batching** | `wait_for` (`ui_idle`, `window_open`, `window_focused`, `element_visible`, `text_visible`), `actions` (1–50 steps + inline assertions & retries) |
+
+---
+
+## Packaging & Development
+
+- **Build `.deb` package:** `./packaging/build-deb.sh` (outputs `dist/superpower-mcp_<version>_amd64.deb`)
+- **Run tests & lints:**
+  ```bash
+  cd src
+  cargo fmt --check
+  cargo clippy --all-targets -- -D warnings
+  cargo test
+  ```
+- **Architecture & Research Docs:** See [knowledge/docs/](knowledge/docs/development-plan.md).

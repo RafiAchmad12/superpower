@@ -141,7 +141,11 @@ src/
 
 ---
 
-## 3. Suggested Build Order (First Coding Session)
-1. **Scaffold Milestone 0** in `src/` (`Cargo.toml`, `rmcp` stdio server, `setup`/`doctor`/`serve` CLI).
-2. **Implement Milestone 1** (`ashpd` portal persistence + `pipewire` capture + `reis` `libei` input).
-3. **Verify E2E on Ubuntu GNOME Wayland** (1-time consent → restart → zero-prompt screenshot & click) before layering AT-SPI2, OCR, and batch assertions in Milestones 2–4.
+## 3. Milestone Implementation Status (v1.0 Complete)
+- **Milestone 0 (`fc032c4`):** Rust `rmcp` stdio server, `serve`/`setup`/`doctor` CLI, private `0600` state store, backend traits — **Done**.
+- **Milestone 1 (`eb19ad7`):** `ashpd` combined `RemoteDesktop` + `ScreenCast` `PersistMode::ExplicitlyRevoked` (`restore_token` rotation), PipeWire/Portal capture, pure-Rust `reis` (`libei`) + `kbvm` input — **Done**.
+- **Milestone 2 (`992258b`):** XDG `.desktop` app launcher, GNOME Shell / AT-SPI2 zero-setup window manager, bidirectional Portal/Wayland clipboard — **Done**.
+- **Milestone 3 (`64c22b4`):** AT-SPI2 semantic UI inspector (`@eN` refs, `click_element`, `type_into`), `target_window` focus guards, pure-Rust Set-of-Mark overlays — **Done**.
+- **Milestone 4 (`ddc30d6`):** Local OCR (`find_text` with dark-UI inversion & upscaling), `wait_for` smart waits (`ui_idle`/window/element/text), resilient `actions` batch engine — **Done**.
+- **Milestone 5 (`f48be89`):** Safety guardrails (`policy.json`, password/polkit blocking, `DevicePaused` human override), 1-click `superpower-mcp setup` for Antigravity/Claude/Codex — **Done**.
+- **Milestone 6:** E2E `stdio` integration tests, `README.md`, `install-ubuntu.sh`, `build-deb.sh`, and GitHub Actions CI — **Done**.

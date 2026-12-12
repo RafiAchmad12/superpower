@@ -1,10 +1,12 @@
-# Rust build artifacts
+# Rust build artifacts & dist packages
 /src/target/
 target/
+/dist/
 **/*.rs.bk
 
 # Local runtime state & secrets
 state.json
+policy.json
 *restore_token*
 *.log
 

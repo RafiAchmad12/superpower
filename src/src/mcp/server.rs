@@ -562,7 +562,7 @@ impl SuperpowerServer {
         let status = HealthStatus {
             server: env!("CARGO_PKG_NAME").to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
-            milestone: "Milestone 5 (safety guardrails & 1-click E2E setup)".to_string(),
+            milestone: "v1.0 (ready)".to_string(),
             session_type: std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".into()),
             desktop: std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| "unknown".into()),
             config_dir: self.paths.config_dir.display().to_string(),
@@ -583,8 +583,9 @@ impl SuperpowerServer {
                 "local_ocr_find_text".into(),
                 "smart_waits_and_batch_actions".into(),
                 "safety_guardrails_and_human_override".into(),
+                "e2e_packaging".into(),
             ],
-            capabilities_pending: vec!["e2e_packaging".into()],
+            capabilities_pending: Vec::new(),
         };
         Json(status)
     }
@@ -1017,25 +1018,21 @@ mod tests {
     use std::path::PathBuf;
 
     #[tokio::test]
-    async fn health_check_reports_milestone_4_metadata() {
+    async fn health_check_reports_v1_metadata() {
         let server = SuperpowerServer::new(AppPaths::from_base_dir(&PathBuf::from("/tmp")));
         let Json(status) = server.health_check().await;
         assert_eq!(status.server, "superpower-mcp");
+        assert!(status.capabilities_pending.is_empty());
         assert!(
             status
                 .capabilities_ready
-                .contains(&"local_ocr_find_text".to_string())
-        );
-        assert!(
-            status
-                .capabilities_ready
-                .contains(&"smart_waits_and_batch_actions".to_string())
+                .contains(&"e2e_packaging".to_string())
         );
         assert!(!status.portal_connected);
     }
 
     #[test]
-    fn server_registers_all_milestone_4_tools() {
+    fn server_registers_all_v1_tools() {
         let server = SuperpowerServer::new(AppPaths::from_base_dir(&PathBuf::from("/tmp")));
         let info = ServerHandler::get_info(&server);
         assert!(info.capabilities.tools.is_some());
