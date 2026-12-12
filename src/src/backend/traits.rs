@@ -1,9 +1,9 @@
-// Scaffolding traits implemented in Milestones 1-3.
 #![allow(dead_code)]
 
 use std::future::Future;
 use std::pin::Pin;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -24,8 +24,17 @@ pub enum BackendError {
     Internal(String),
 }
 
+impl From<BackendError> for rmcp::ErrorData {
+    fn from(err: BackendError) -> Self {
+        match err {
+            BackendError::InvalidTarget(msg) => rmcp::ErrorData::invalid_params(msg, None),
+            other => rmcp::ErrorData::internal_error(other.to_string(), None),
+        }
+    }
+}
+
 /// Rectangle in desktop/screenshot pixel coordinates.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct Rect {
     pub x: i32,
     pub y: i32,
@@ -33,15 +42,36 @@ pub struct Rect {
     pub height: u32,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ImageFormat {
+    #[default]
+    Jpeg,
+    Png,
+    Webp,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum MouseButton {
+    #[default]
     Left,
     Right,
     Middle,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+impl MouseButton {
+    /// Linux evdev button code (`BTN_LEFT` / `BTN_RIGHT` / `BTN_MIDDLE`).
+    pub const fn to_evdev(self) -> u32 {
+        match self {
+            Self::Left => 0x110,
+            Self::Right => 0x111,
+            Self::Middle => 0x112,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum KeyModifier {
     Ctrl,
@@ -57,6 +87,7 @@ pub struct CapturedFrame {
     pub mime_type: String,
     pub bytes: Vec<u8>,
     pub changed: bool,
+    pub source: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,10 +105,10 @@ pub struct AppInfo {
     pub name: String,
 }
 
-/// Captures full desktop, region, or window frames.
+/// Captures full desktop or cropped region frames.
 pub trait ScreenCapture: Send + Sync {
-    fn capture_full(&self) -> BoxFuture<'_, CapturedFrame>;
-    fn capture_region(&self, region: Rect) -> BoxFuture<'_, CapturedFrame>;
+    fn capture_full(&self, format: ImageFormat) -> BoxFuture<'_, CapturedFrame>;
+    fn capture_region(&self, region: Rect, format: ImageFormat) -> BoxFuture<'_, CapturedFrame>;
 }
 
 /// Injects pointer and keyboard events on the active desktop session.
@@ -91,11 +122,24 @@ pub trait InputDriver: Send + Sync {
         count: u8,
         modifiers: &[KeyModifier],
     ) -> BoxFuture<'_, ()>;
+    fn drag(
+        &self,
+        start_x: f64,
+        start_y: f64,
+        end_x: f64,
+        end_y: f64,
+        button: MouseButton,
+    ) -> BoxFuture<'_, ()>;
+    fn mouse_down(&self, button: MouseButton, pos: Option<(f64, f64)>) -> BoxFuture<'_, ()>;
+    fn mouse_up(&self, button: MouseButton, pos: Option<(f64, f64)>) -> BoxFuture<'_, ()>;
+    fn scroll(&self, horizontal: i32, vertical: i32, pos: Option<(f64, f64)>) -> BoxFuture<'_, ()>;
+    fn cursor_position(&self) -> BoxFuture<'_, (f64, f64)>;
     fn type_text(&self, text: &str) -> BoxFuture<'_, ()>;
     fn press_keys(&self, keys: &str, repeat: u32) -> BoxFuture<'_, ()>;
+    fn hold_keys(&self, keys: &str, seconds: f64) -> BoxFuture<'_, ()>;
 }
 
-/// Lists and controls application windows.
+/// Lists and controls application windows (implemented in Milestone 2).
 pub trait WindowManager: Send + Sync {
     fn list_windows(&self) -> BoxFuture<'_, Vec<WindowInfo>>;
     fn activate_window(&self, window_id: u64) -> BoxFuture<'_, ()>;
@@ -103,7 +147,7 @@ pub trait WindowManager: Send + Sync {
     fn close_window(&self, window_id: u64) -> BoxFuture<'_, ()>;
 }
 
-/// Reads and writes desktop clipboard text.
+/// Reads and writes desktop clipboard text (implemented in Milestone 2).
 pub trait Clipboard: Send + Sync {
     fn get_text(&self) -> BoxFuture<'_, String>;
     fn set_text(&self, text: &str) -> BoxFuture<'_, ()>;
