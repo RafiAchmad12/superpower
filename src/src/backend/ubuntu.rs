@@ -12,6 +12,7 @@ use crate::{
         windows_gnome::UbuntuWindowManager,
     },
     config::AppPaths,
+    perception::atspi_tree::AtspiInspector,
 };
 
 struct ActiveSession {
@@ -20,13 +21,14 @@ struct ActiveSession {
 }
 
 /// Coordinates lazy 1-time portal initialization and provides capture, input,
-/// window management, and clipboard drivers.
+/// window management, clipboard, and AT-SPI2 semantic inspection.
 #[derive(Clone)]
 pub struct UbuntuBackend {
     paths: AppPaths,
     session: Arc<Mutex<Option<ActiveSession>>>,
     clipboard: Arc<DesktopClipboard>,
     windows: Arc<UbuntuWindowManager>,
+    inspector: Arc<AtspiInspector>,
 }
 
 impl UbuntuBackend {
@@ -36,6 +38,7 @@ impl UbuntuBackend {
             session: Arc::new(Mutex::new(None)),
             clipboard: Arc::new(DesktopClipboard::new()),
             windows: Arc::new(UbuntuWindowManager::new()),
+            inspector: Arc::new(AtspiInspector::new()),
         }
     }
 
@@ -86,6 +89,10 @@ impl UbuntuBackend {
 
     pub fn windows(&self) -> &Arc<UbuntuWindowManager> {
         &self.windows
+    }
+
+    pub fn inspector(&self) -> &Arc<AtspiInspector> {
+        &self.inspector
     }
 
     pub async fn is_connected(&self) -> bool {

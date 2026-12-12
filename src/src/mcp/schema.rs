@@ -11,6 +11,8 @@ pub struct ScreenshotParams {
     pub region: Option<Rect>,
     /// Output image format (`jpeg`, `png`, or `webp`; defaults to `jpeg`).
     pub format: Option<ImageFormat>,
+    /// Overlay Set-of-Mark numbered bounding boxes on interactive AT-SPI2 elements (defaults to false).
+    pub annotate: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -85,6 +87,8 @@ pub struct ScrollParams {
 pub struct TypeTextParams {
     /// Text to type into the currently focused window.
     pub text: String,
+    /// Optional window ID to focus and verify before typing (prevents keystroke leaks).
+    pub target_window: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -93,6 +97,8 @@ pub struct PressKeysParams {
     pub keys: String,
     /// Number of times to repeat (1-50; defaults to 1).
     pub repeat: Option<u32>,
+    /// Optional window ID to focus and verify before pressing keys.
+    pub target_window: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -137,4 +143,46 @@ pub struct SetWindowFrameParams {
 pub struct SetClipboardParams {
     /// Text to place on the desktop clipboard.
     pub text: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema, Default)]
+pub struct GetUiTreeParams {
+    /// Optional window ID from `list_windows` (defaults to active focused window).
+    pub window: Option<u64>,
+    /// Maximum traversal depth (1-20; defaults to 8).
+    pub max_depth: Option<usize>,
+    /// Include only interactive controls (defaults to true for token efficiency).
+    pub interactive_only: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct FindElementsParams {
+    /// Case-insensitive substring to match against accessible element names (empty matches all).
+    pub query: String,
+    /// Optional AT-SPI role filter (e.g. `"button"`, `"text"`, `"link"`).
+    pub role: Option<String>,
+    /// Optional window ID from `list_windows` (defaults to active focused window).
+    pub window: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ClickElementParams {
+    /// Element reference from `get_ui_tree` or `find_elements` (e.g. `"@e12"` or `"12"`).
+    pub element_id: String,
+    /// Mouse button (`left`, `right`, or `middle`; defaults to `left`).
+    pub button: Option<MouseButton>,
+    /// Click count (1-3; defaults to 1).
+    pub count: Option<u8>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TypeIntoParams {
+    /// Target input element ID from `get_ui_tree` or `find_elements` (e.g. `"@e3"`).
+    pub element_id: String,
+    /// Text to enter.
+    pub text: String,
+    /// Select all and clear existing contents before typing (defaults to false).
+    pub clear: Option<bool>,
+    /// Press Return/Enter after typing (defaults to false).
+    pub submit: Option<bool>,
 }

@@ -23,17 +23,19 @@ use crate::{
     },
     config::AppPaths,
     mcp::schema::{
-        ClickParams, DragParams, HoldKeysParams, MouseButtonParams, MovePointerParams,
-        OpenApplicationParams, OpenParams, PressKeysParams, ScreenshotParams, ScrollParams,
-        SetClipboardParams, SetWindowFrameParams, TypeTextParams, WindowIdParams, ZoomParams,
+        ClickElementParams, ClickParams, DragParams, FindElementsParams, GetUiTreeParams,
+        HoldKeysParams, MouseButtonParams, MovePointerParams, OpenApplicationParams, OpenParams,
+        PressKeysParams, ScreenshotParams, ScrollParams, SetClipboardParams, SetWindowFrameParams,
+        TypeIntoParams, TypeTextParams, WindowIdParams, ZoomParams,
     },
+    perception::{atspi_tree::format_ui_tree, som_overlay::render_som_overlay},
 };
 
 const SERVER_INSTRUCTIONS: &str = "\
 Superpower Desktop MCP controls an Ubuntu/Wayland desktop reliably with 1-time portal persistence.
-Take a screenshot first so x/y coordinates match the latest desktop dimensions.
-Use zoom for dense/small UI controls (like Blender panels), press_keys for shortcuts, and verify \
-window focus before type_text.";
+Prefer get_ui_tree / find_elements + click_element / type_into before taking vision screenshots.
+For custom-canvas apps (like Blender), use zoom + press_keys shortcuts.
+Pass target_window on type_text / press_keys when focus may have shifted.";
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct HealthStatus {
@@ -99,7 +101,8 @@ impl SuperpowerServer {
         let status = HealthStatus {
             server: env!("CARGO_PKG_NAME").to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
-            milestone: "Milestone 2 (apps, windows & bidirectional clipboard)".to_string(),
+            milestone: "Milestone 3 (AT-SPI2 semantic tree, focus guards & Set-of-Mark)"
+                .to_string(),
             session_type: std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".into()),
             desktop: std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| "unknown".into()),
             config_dir: self.paths.config_dir.display().to_string(),
@@ -113,10 +116,10 @@ impl SuperpowerServer {
                 "libei_input_driver".into(),
                 "app_and_window_manager".into(),
                 "clipboard_read_write".into(),
-            ],
-            capabilities_pending: vec![
                 "atspi_semantic_tree".into(),
                 "focus_guards_and_som".into(),
+            ],
+            capabilities_pending: vec![
                 "local_ocr_find_text".into(),
                 "smart_waits_and_batch_actions".into(),
             ],
@@ -126,7 +129,7 @@ impl SuperpowerServer {
 
     #[tool(
         name = "screenshot",
-        description = "Capture the full desktop or a cropped region. Coordinates of pointer tools use pixels of the latest screenshot."
+        description = "Capture the full desktop or a cropped region, optionally with Set-of-Mark element numbering (annotate=true)."
     )]
     async fn screenshot(
         &self,
@@ -137,6 +140,36 @@ impl SuperpowerServer {
         }
         let (capture, _) = self.backend.ensure_session().await?;
         let fmt = params.format.unwrap_or(ImageFormat::Jpeg);
+
+        if params.annotate.unwrap_or(false) {
+            let elements = self
+                .backend
+                .inspector()
+                .inspect_tree(None, None, true)
+                .await
+                .unwrap_or_default();
+            let elements_for_overlay = elements.clone();
+            let frame = capture
+                .capture_with_overlay(params.region, fmt, move |img| {
+                    render_som_overlay(img, &elements_for_overlay)
+                })
+                .await?;
+            let meta = serde_json::json!({
+                "width": frame.width,
+                "height": frame.height,
+                "mime_type": frame.mime_type,
+                "changed": frame.changed,
+                "source": frame.source,
+                "annotated_elements": elements.len(),
+            });
+            let encoded = BASE64.encode(&frame.bytes);
+            let legend = format_ui_tree(&elements);
+            return Ok(CallToolResult::success(vec![
+                ContentBlock::text(format!("{meta}\n{legend}")),
+                ContentBlock::image(encoded, frame.mime_type),
+            ]));
+        }
+
         let frame = match params.region {
             Some(region) => capture.capture_region(region, fmt).await?,
             None => capture.capture_full(fmt).await?,
@@ -300,12 +333,15 @@ impl SuperpowerServer {
 
     #[tool(
         name = "type_text",
-        description = "Type text into the currently focused window (line breaks become Enter, tabs become Tab)."
+        description = "Type text into the focused window (optionally verifying target_window focus first)."
     )]
     async fn type_text(
         &self,
         Parameters(params): Parameters<TypeTextParams>,
     ) -> Result<CallToolResult, ErrorData> {
+        if let Some(win_id) = params.target_window {
+            self.backend.windows().ensure_focused(win_id).await?;
+        }
         let (_, input) = self.backend.ensure_session().await?;
         input.type_text(&params.text).await?;
         Ok(CallToolResult::success(vec![ContentBlock::text(
@@ -321,6 +357,9 @@ impl SuperpowerServer {
         &self,
         Parameters(params): Parameters<PressKeysParams>,
     ) -> Result<CallToolResult, ErrorData> {
+        if let Some(win_id) = params.target_window {
+            self.backend.windows().ensure_focused(win_id).await?;
+        }
         let (_, input) = self.backend.ensure_session().await?;
         let repeat = params.repeat.unwrap_or(1).clamp(1, 50);
         input.press_keys(&params.keys, repeat).await?;
@@ -524,6 +563,137 @@ impl SuperpowerServer {
             "Clipboard updated",
         )]))
     }
+
+    #[tool(
+        name = "get_ui_tree",
+        description = "Inspect the semantic AT-SPI2 UI tree of the active (or specified) window with @eN element IDs and bounds."
+    )]
+    async fn get_ui_tree(
+        &self,
+        Parameters(params): Parameters<GetUiTreeParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let interactive_only = params.interactive_only.unwrap_or(true);
+        let elements = self
+            .backend
+            .inspector()
+            .inspect_tree(params.window, params.max_depth, interactive_only)
+            .await?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            format_ui_tree(&elements),
+        )]))
+    }
+
+    #[tool(
+        name = "find_elements",
+        description = "Search accessible UI elements by name substring and optional role, returning @eN IDs and bounds."
+    )]
+    async fn find_elements(
+        &self,
+        Parameters(params): Parameters<FindElementsParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let matches = self
+            .backend
+            .inspector()
+            .find_elements(&params.query, params.role.as_deref(), params.window)
+            .await?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            format_ui_tree(&matches),
+        )]))
+    }
+
+    #[tool(
+        name = "click_element",
+        description = "Focus target window and click a semantic element ID (from get_ui_tree or find_elements) without pixel guessing."
+    )]
+    async fn click_element(
+        &self,
+        Parameters(params): Parameters<ClickElementParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let el = self
+            .backend
+            .inspector()
+            .get_cached(&params.element_id)
+            .await
+            .ok_or_else(|| {
+                ErrorData::invalid_params(
+                    format!(
+                        "element '{}' not in cache; run get_ui_tree or find_elements first",
+                        params.element_id
+                    ),
+                    None,
+                )
+            })?;
+
+        let _ = self.backend.windows().ensure_focused(el.window_id).await;
+        let button = params.button.unwrap_or(MouseButton::Left);
+        let count = params.count.unwrap_or(1).clamp(1, 3);
+
+        if button == MouseButton::Left
+            && count == 1
+            && self
+                .backend
+                .inspector()
+                .try_do_default_action(&el)
+                .await
+                .unwrap_or(false)
+        {
+            return Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+                "Activated {} [{}] {:?}",
+                el.id, el.role, el.name
+            ))]));
+        }
+
+        let (cx, cy) = el.center();
+        let (_, input) = self.backend.ensure_session().await?;
+        input.click(cx, cy, button, count, &[]).await?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+            "Clicked {} [{}] {:?} at ({:.0}, {:.0})",
+            el.id, el.role, el.name, cx, cy
+        ))]))
+    }
+
+    #[tool(
+        name = "type_into",
+        description = "Focus window, click a semantic input element ID, optionally clear it, and type text (optionally pressing Enter)."
+    )]
+    async fn type_into(
+        &self,
+        Parameters(params): Parameters<TypeIntoParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let el = self
+            .backend
+            .inspector()
+            .get_cached(&params.element_id)
+            .await
+            .ok_or_else(|| {
+                ErrorData::invalid_params(
+                    format!(
+                        "element '{}' not in cache; run get_ui_tree or find_elements first",
+                        params.element_id
+                    ),
+                    None,
+                )
+            })?;
+
+        let _ = self.backend.windows().ensure_focused(el.window_id).await;
+        let (_, input) = self.backend.ensure_session().await?;
+        let (cx, cy) = el.center();
+        input.click(cx, cy, MouseButton::Left, 1, &[]).await?;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        if params.clear.unwrap_or(false) {
+            input.press_keys("ctrl+a", 1).await?;
+            input.press_keys("BackSpace", 1).await?;
+        }
+        input.type_text(&params.text).await?;
+        if params.submit.unwrap_or(false) {
+            input.press_keys("Return", 1).await?;
+        }
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+            "Typed into {} [{}] {:?}",
+            el.id, el.role, el.name
+        ))]))
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -582,6 +752,10 @@ mod tests {
             "close_window",
             "get_clipboard",
             "set_clipboard",
+            "get_ui_tree",
+            "find_elements",
+            "click_element",
+            "type_into",
         ] {
             assert!(
                 server.tool_router.has_route(tool_name),

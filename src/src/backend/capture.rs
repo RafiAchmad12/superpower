@@ -68,6 +68,37 @@ impl PortalScreenCapture {
         });
     }
 
+    /// Captures the full desktop as an encoded frame after optionally running an image transform
+    /// (such as Set-of-Mark annotation) before encoding.
+    pub async fn capture_with_overlay<F>(
+        &self,
+        region: Option<Rect>,
+        format: ImageFormat,
+        transform: F,
+    ) -> Result<CapturedFrame, BackendError>
+    where
+        F: FnOnce(&DynamicImage) -> DynamicImage,
+    {
+        let frame = self.acquire_frame().await?;
+        let base = match region {
+            Some(r) => crop_image(&frame.image, r)?,
+            None => frame.image,
+        };
+        let transformed = transform(&base);
+        let changed = self.mark_changed(frame.hash);
+        let width = transformed.width();
+        let height = transformed.height();
+        let (bytes, mime_type) = encode_image(&transformed, format)?;
+        Ok(CapturedFrame {
+            width,
+            height,
+            mime_type: mime_type.to_string(),
+            bytes,
+            changed,
+            source: frame.source.to_string(),
+        })
+    }
+
     async fn acquire_frame(&self) -> Result<CachedFrame, BackendError> {
         if let Some(frame) = self.latest.read().await.clone()
             && frame.source == "pipewire-stream"

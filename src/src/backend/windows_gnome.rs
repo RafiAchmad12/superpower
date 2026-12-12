@@ -267,6 +267,19 @@ impl UbuntuWindowManager {
         Ok(windows)
     }
 
+    /// Verifies that `window_id` holds focus, activating it if needed.
+    pub async fn ensure_focused(&self, window_id: u64) -> Result<(), BackendError> {
+        let windows = self.list_windows().await?;
+        if let Some(win) = windows.iter().find(|w| w.id == window_id)
+            && win.is_focused
+        {
+            return Ok(());
+        }
+        self.activate_window(window_id).await?;
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        Ok(())
+    }
+
     async fn resolve_window_ref(&self, window_id: u64) -> Result<WindowRef, BackendError> {
         if let Some(found) = self.window_refs.lock().await.get(&window_id).cloned() {
             return Ok(found);
