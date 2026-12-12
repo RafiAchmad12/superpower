@@ -181,16 +181,19 @@ impl AtspiInspector {
         let mut visited = 0usize;
 
         for (win_id, bus, path) in target_windows {
-            walk_node(
-                &conn,
-                win_id,
-                &bus,
-                &path,
-                0,
-                depth_limit,
-                interactive_only,
-                &mut visited,
-                &mut collected,
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(1500),
+                walk_node(
+                    &conn,
+                    win_id,
+                    &bus,
+                    &path,
+                    0,
+                    depth_limit,
+                    interactive_only,
+                    &mut visited,
+                    &mut collected,
+                ),
             )
             .await;
             if visited >= MAX_NODES_PER_WALK {
@@ -282,45 +285,44 @@ fn walk_node<'a>(
             .unwrap_or_else(|_| "unknown".to_string());
         let name: String = acc.get_property("Name").await.unwrap_or_default();
 
-        let bounds = if let Ok(comp) =
-            Proxy::new(conn, bus_name, object_path, ATSPI_COMPONENT_IFACE).await
+        // Pre-filter before issuing an extra D-Bus `GetExtents` call on non-interactive containers.
+        let might_keep = if interactive_only {
+            is_interactive_role(&role)
+        } else {
+            !name.trim().is_empty() || is_interactive_role(&role)
+        };
+
+        if might_keep
+            && let Ok(comp) = Proxy::new(conn, bus_name, object_path, ATSPI_COMPONENT_IFACE).await
         {
             let (x, y, w, h): (i32, i32, i32, i32) = comp
                 .call("GetExtents", &(ATSPI_COORD_SCREEN,))
                 .await
                 .unwrap_or((0, 0, 0, 0));
-            Rect {
+            let bounds = Rect {
                 x,
                 y,
                 width: w.max(0) as u32,
                 height: h.max(0) as u32,
+            };
+            if should_keep_element(&role, &name, bounds, interactive_only) {
+                let idx = out.len() + 1;
+                let role_lower = role.to_ascii_lowercase();
+                out.push(UiElement {
+                    id: format!("@e{idx}"),
+                    som_index: idx,
+                    window_id,
+                    role: role.clone(),
+                    name: name.trim().to_string(),
+                    bounds,
+                    focused: has_atspi_state(&states, ATSPI_STATE_FOCUSED),
+                    enabled: has_atspi_state(&states, ATSPI_STATE_ENABLED),
+                    editable: has_atspi_state(&states, ATSPI_STATE_EDITABLE),
+                    is_password: role_lower == "password text",
+                    bus_name: bus_name.to_string(),
+                    object_path: object_path.to_string(),
+                });
             }
-        } else {
-            Rect {
-                x: 0,
-                y: 0,
-                width: 0,
-                height: 0,
-            }
-        };
-
-        if should_keep_element(&role, &name, bounds, interactive_only) {
-            let idx = out.len() + 1;
-            let role_lower = role.to_ascii_lowercase();
-            out.push(UiElement {
-                id: format!("@e{idx}"),
-                som_index: idx,
-                window_id,
-                role: role.clone(),
-                name: name.trim().to_string(),
-                bounds,
-                focused: has_atspi_state(&states, ATSPI_STATE_FOCUSED),
-                enabled: has_atspi_state(&states, ATSPI_STATE_ENABLED),
-                editable: has_atspi_state(&states, ATSPI_STATE_EDITABLE),
-                is_password: role_lower == "password text",
-                bus_name: bus_name.to_string(),
-                object_path: object_path.to_string(),
-            });
         }
 
         if depth == max_depth || *visited >= MAX_NODES_PER_WALK {

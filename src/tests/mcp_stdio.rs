@@ -106,15 +106,18 @@ fn read_only_policy_blocks_mutating_tools_over_stdio() {
             r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"e2e","version":"1.0"}}}"#,
             r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
             r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"click","arguments":{"x":10,"y":10}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"open","arguments":{"target":"https://example.com"}}}"#,
         ],
     );
 
-    assert_eq!(responses.len(), 2);
-    let err_msg = responses[1]["error"]["message"].as_str().unwrap();
-    assert!(
-        err_msg.contains("read_only safety policy is enabled"),
-        "unexpected error: {err_msg}"
-    );
+    assert_eq!(responses.len(), 3);
+    for idx in [1, 2] {
+        let err_msg = responses[idx]["error"]["message"].as_str().unwrap();
+        assert!(
+            err_msg.contains("read_only safety policy is enabled"),
+            "unexpected error on response {idx}: {err_msg}"
+        );
+    }
 
     let _ = fs::remove_dir_all(&cfg);
 }

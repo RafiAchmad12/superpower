@@ -153,12 +153,11 @@ impl SuperpowerServer {
     pub(crate) async fn exec_click(&self, params: ClickParams) -> Result<String, ErrorData> {
         self.backend.guard_mutation().await?;
         let (_, input) = self.backend.ensure_session().await?;
+        let (lx, ly) = self.backend.screenshot_to_logical(params.x, params.y).await;
         let button = params.button.unwrap_or(MouseButton::Left);
         let count = params.count.unwrap_or(1).clamp(1, 3);
         let mods = params.modifiers.unwrap_or_default();
-        input
-            .click(params.x, params.y, button, count, &mods)
-            .await?;
+        input.click(lx, ly, button, count, &mods).await?;
         Ok(format!("Clicked ({}, {})", params.x, params.y))
     }
 
@@ -168,23 +167,24 @@ impl SuperpowerServer {
     ) -> Result<String, ErrorData> {
         self.backend.guard_mutation().await?;
         let (_, input) = self.backend.ensure_session().await?;
-        input.move_pointer(params.x, params.y).await?;
+        let (lx, ly) = self.backend.screenshot_to_logical(params.x, params.y).await;
+        input.move_pointer(lx, ly).await?;
         Ok(format!("Moved pointer to ({}, {})", params.x, params.y))
     }
 
     pub(crate) async fn exec_drag(&self, params: DragParams) -> Result<String, ErrorData> {
         self.backend.guard_mutation().await?;
         let (_, input) = self.backend.ensure_session().await?;
+        let (sx, sy) = self
+            .backend
+            .screenshot_to_logical(params.start_x, params.start_y)
+            .await;
+        let (ex, ey) = self
+            .backend
+            .screenshot_to_logical(params.end_x, params.end_y)
+            .await;
         let button = params.button.unwrap_or(MouseButton::Left);
-        input
-            .drag(
-                params.start_x,
-                params.start_y,
-                params.end_x,
-                params.end_y,
-                button,
-            )
-            .await?;
+        input.drag(sx, sy, ex, ey, button).await?;
         Ok(format!(
             "Dragged ({}, {}) -> ({}, {})",
             params.start_x, params.start_y, params.end_x, params.end_y
@@ -198,7 +198,11 @@ impl SuperpowerServer {
         self.backend.guard_mutation().await?;
         let (_, input) = self.backend.ensure_session().await?;
         let button = params.button.unwrap_or(MouseButton::Left);
-        input.mouse_down(button, params.x.zip(params.y)).await?;
+        let pos = match params.x.zip(params.y) {
+            Some((x, y)) => Some(self.backend.screenshot_to_logical(x, y).await),
+            None => None,
+        };
+        input.mouse_down(button, pos).await?;
         Ok("Mouse button pressed".to_string())
     }
 
@@ -209,18 +213,26 @@ impl SuperpowerServer {
         self.backend.guard_mutation().await?;
         let (_, input) = self.backend.ensure_session().await?;
         let button = params.button.unwrap_or(MouseButton::Left);
-        input.mouse_up(button, params.x.zip(params.y)).await?;
+        let pos = match params.x.zip(params.y) {
+            Some((x, y)) => Some(self.backend.screenshot_to_logical(x, y).await),
+            None => None,
+        };
+        input.mouse_up(button, pos).await?;
         Ok("Mouse button released".to_string())
     }
 
     pub(crate) async fn exec_scroll(&self, params: ScrollParams) -> Result<String, ErrorData> {
         self.backend.guard_mutation().await?;
         let (_, input) = self.backend.ensure_session().await?;
+        let pos = match params.x.zip(params.y) {
+            Some((x, y)) => Some(self.backend.screenshot_to_logical(x, y).await),
+            None => None,
+        };
         input
             .scroll(
                 params.horizontal.unwrap_or(0),
                 params.vertical.unwrap_or(0),
-                params.x.zip(params.y),
+                pos,
             )
             .await?;
         Ok("Scrolled".to_string())
@@ -759,6 +771,7 @@ impl SuperpowerServer {
         &self,
         Parameters(params): Parameters<OpenApplicationParams>,
     ) -> Result<CallToolResult, ErrorData> {
+        self.backend.guard_mutation().await?;
         let apps = tokio::task::spawn_blocking(scan_applications)
             .await
             .map_err(|e| ErrorData::internal_error(format!("app scan panicked: {e}"), None))?;
@@ -810,6 +823,7 @@ impl SuperpowerServer {
         &self,
         Parameters(params): Parameters<OpenParams>,
     ) -> Result<CallToolResult, ErrorData> {
+        self.backend.guard_mutation().await?;
         let opened = open_target(&params.target).await?;
         Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "Opened {opened}"

@@ -24,6 +24,7 @@ sudo apt install -y \
   pipewire \
   gstreamer1.0-pipewire \
   gstreamer1.0-plugins-base \
+  gstreamer1.0-plugins-good \
   tesseract-ocr \
   wl-clipboard
 ```

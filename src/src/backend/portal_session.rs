@@ -16,8 +16,9 @@ use crate::{
     config::{AppPaths, PersistedState},
 };
 
-/// Active Ubuntu/GNOME XDG portal session holding EIS, PipeWire, and optional Clipboard handles.
+/// Active Ubuntu/GNOME XDG portal session holding session lifetime, EIS, PipeWire, and optional Clipboard handles.
 pub struct PortalSessionHandles {
+    pub session: Arc<Session<RemoteDesktop>>,
     pub eis_fd: OwnedFd,
     pub pipewire_fd: OwnedFd,
     pub stream: Option<Stream>,
@@ -44,10 +45,12 @@ pub async fn establish_portal_session(
         .await
         .map_err(|e| BackendError::Unavailable(format!("ScreenCast portal unavailable: {e}")))?;
 
-    let session = remote_desktop
-        .create_session(CreateSessionOptions::default())
-        .await
-        .map_err(|e| BackendError::Unavailable(format!("portal CreateSession failed: {e}")))?;
+    let session = Arc::new(
+        remote_desktop
+            .create_session(CreateSessionOptions::default())
+            .await
+            .map_err(|e| BackendError::Unavailable(format!("portal CreateSession failed: {e}")))?,
+    );
 
     // Per xdg-desktop-portal spec, persist_mode + restore_token belong ONLY on RemoteDesktop.
     let mut dev_opts = SelectDevicesOptions::default()
@@ -111,34 +114,7 @@ pub async fn establish_portal_session(
     }
 
     let clipboard = if response.is_clipboard_enabled() {
-        let shared_session = Arc::new(session);
-        let cb_handle = clipboard_proxy.map(|cb| (cb, Arc::clone(&shared_session)));
-        let pipewire_fd = screencast
-            .open_pipe_wire_remote(&shared_session, OpenPipeWireRemoteOptions::default())
-            .await
-            .map_err(|e| BackendError::Unavailable(format!("OpenPipeWireRemote failed: {e}")))?;
-        let eis_fd = remote_desktop
-            .connect_to_eis(&shared_session, ConnectToEISOptions::default())
-            .await
-            .map_err(|e| {
-                BackendError::Unavailable(format!(
-                    "ConnectToEIS failed (compositor may lack libei support): {e}"
-                ))
-            })?;
-        let stream = response.streams().first().cloned();
-        tracing::info!(
-            had_prior_token,
-            clipboard_enabled = cb_handle.is_some(),
-            stream_node = stream.as_ref().map(|s| s.pipe_wire_node_id()),
-            "portal RemoteDesktop + ScreenCast session active"
-        );
-        return Ok(PortalSessionHandles {
-            eis_fd,
-            pipewire_fd,
-            stream,
-            restored_from_token: had_prior_token,
-            clipboard: cb_handle,
-        });
+        clipboard_proxy.map(|cb| (cb, Arc::clone(&session)))
     } else {
         None
     };
@@ -160,12 +136,13 @@ pub async fn establish_portal_session(
 
     tracing::info!(
         had_prior_token,
-        clipboard_enabled = false,
+        clipboard_enabled = clipboard.is_some(),
         stream_node = stream.as_ref().map(|s| s.pipe_wire_node_id()),
         "portal RemoteDesktop + ScreenCast session active"
     );
 
     Ok(PortalSessionHandles {
+        session,
         eis_fd,
         pipewire_fd,
         stream,

@@ -170,95 +170,18 @@ impl UbuntuWindowManager {
         let mut refs = self.window_refs.lock().await;
 
         for (app_bus, app_path) in apps {
-            let Ok(app_proxy) = Proxy::new(
-                &conn,
-                app_bus.as_str(),
-                app_path.as_str(),
-                ATSPI_ACCESSIBLE_IFACE,
+            let scan_res = tokio::time::timeout(
+                std::time::Duration::from_millis(750),
+                scan_atspi_app_windows(&conn, &app_bus, app_path.as_str()),
             )
-            .await
-            else {
+            .await;
+            let Ok(app_windows) = scan_res else {
+                tracing::debug!(app_bus, "AT-SPI window scan timed out for app");
                 continue;
             };
-            let app_name: String = app_proxy.get_property("Name").await.unwrap_or_default();
-            let Ok(children) = app_proxy
-                .call::<_, _, Vec<(String, OwnedObjectPath)>>("GetChildren", &())
-                .await
-            else {
-                continue;
-            };
-
-            for (win_bus, win_path) in children {
-                let Ok(win_acc) = Proxy::new(
-                    &conn,
-                    win_bus.as_str(),
-                    win_path.as_str(),
-                    ATSPI_ACCESSIBLE_IFACE,
-                )
-                .await
-                else {
-                    continue;
-                };
-
-                let role: u32 = win_acc.call("GetRole", &()).await.unwrap_or(0);
-                if !matches!(
-                    role,
-                    ATSPI_ROLE_FRAME | ATSPI_ROLE_WINDOW | ATSPI_ROLE_DIALOG
-                ) {
-                    continue;
-                }
-
-                let title: String = win_acc.get_property("Name").await.unwrap_or_default();
-                let states: Vec<u32> = win_acc.call("GetState", &()).await.unwrap_or_default();
-                let is_showing = has_atspi_state(&states, ATSPI_STATE_SHOWING)
-                    || has_atspi_state(&states, ATSPI_STATE_VISIBLE);
-                if !is_showing && title.is_empty() {
-                    continue;
-                }
-                let is_focused = has_atspi_state(&states, ATSPI_STATE_ACTIVE);
-
-                let frame = if let Ok(comp) = Proxy::new(
-                    &conn,
-                    win_bus.as_str(),
-                    win_path.as_str(),
-                    ATSPI_COMPONENT_IFACE,
-                )
-                .await
-                {
-                    let (x, y, w, h): (i32, i32, i32, i32) = comp
-                        .call("GetExtents", &(ATSPI_COORD_SCREEN,))
-                        .await
-                        .unwrap_or((0, 0, 0, 0));
-                    Rect {
-                        x,
-                        y,
-                        width: w.max(0) as u32,
-                        height: h.max(0) as u32,
-                    }
-                } else {
-                    Rect {
-                        x: 0,
-                        y: 0,
-                        width: 0,
-                        height: 0,
-                    }
-                };
-
-                let id = stable_window_id(&win_bus, win_path.as_str());
-                refs.insert(
-                    id,
-                    WindowRef::Atspi {
-                        bus_name: win_bus,
-                        object_path: win_path.to_string(),
-                    },
-                );
-                windows.push(WindowInfo {
-                    id,
-                    title,
-                    app_id: app_name.clone(),
-                    frame,
-                    is_focused,
-                });
+            for (win_ref, info) in app_windows {
+                refs.insert(info.id, win_ref);
+                windows.push(info);
             }
         }
 
@@ -267,17 +190,32 @@ impl UbuntuWindowManager {
         Ok(windows)
     }
 
-    /// Verifies that `window_id` holds focus, activating it if needed.
+    /// Verifies that `window_id` holds focus, activating it and confirming focus changed.
     pub async fn ensure_focused(&self, window_id: u64) -> Result<(), BackendError> {
         let windows = self.list_windows().await?;
-        if let Some(win) = windows.iter().find(|w| w.id == window_id)
-            && win.is_focused
-        {
+        let Some(target) = windows.iter().find(|w| w.id == window_id).cloned() else {
+            return Err(BackendError::InvalidTarget(format!(
+                "window {window_id} not found"
+            )));
+        };
+        if target.is_focused {
             return Ok(());
         }
+
         self.activate_window(window_id).await?;
-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-        Ok(())
+        for _ in 0..3 {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            if let Ok(updated) = self.list_windows().await
+                && updated.iter().any(|w| w.id == window_id && w.is_focused)
+            {
+                return Ok(());
+            }
+        }
+
+        Err(BackendError::Unavailable(format!(
+            "could not focus window {} ({:?}); on stock GNOME Wayland without Window Calls extension, click the window directly first",
+            window_id, target.title
+        )))
     }
 
     async fn resolve_window_ref(&self, window_id: u64) -> Result<WindowRef, BackendError> {
@@ -451,6 +389,97 @@ impl WindowManager for UbuntuWindowManager {
             }
         })
     }
+}
+
+async fn scan_atspi_app_windows(
+    conn: &Connection,
+    app_bus: &str,
+    app_path: &str,
+) -> Vec<(WindowRef, WindowInfo)> {
+    let Ok(app_proxy) = Proxy::new(conn, app_bus, app_path, ATSPI_ACCESSIBLE_IFACE).await else {
+        return Vec::new();
+    };
+    let app_name: String = app_proxy.get_property("Name").await.unwrap_or_default();
+    let Ok(children) = app_proxy
+        .call::<_, _, Vec<(String, OwnedObjectPath)>>("GetChildren", &())
+        .await
+    else {
+        return Vec::new();
+    };
+
+    let mut found = Vec::new();
+    for (win_bus, win_path) in children {
+        let Ok(win_acc) = Proxy::new(
+            conn,
+            win_bus.as_str(),
+            win_path.as_str(),
+            ATSPI_ACCESSIBLE_IFACE,
+        )
+        .await
+        else {
+            continue;
+        };
+
+        let role: u32 = win_acc.call("GetRole", &()).await.unwrap_or(0);
+        if !matches!(
+            role,
+            ATSPI_ROLE_FRAME | ATSPI_ROLE_WINDOW | ATSPI_ROLE_DIALOG
+        ) {
+            continue;
+        }
+
+        let title: String = win_acc.get_property("Name").await.unwrap_or_default();
+        let states: Vec<u32> = win_acc.call("GetState", &()).await.unwrap_or_default();
+        let is_showing = has_atspi_state(&states, ATSPI_STATE_SHOWING)
+            || has_atspi_state(&states, ATSPI_STATE_VISIBLE);
+        if !is_showing && title.is_empty() {
+            continue;
+        }
+        let is_focused = has_atspi_state(&states, ATSPI_STATE_ACTIVE);
+
+        let frame = if let Ok(comp) = Proxy::new(
+            conn,
+            win_bus.as_str(),
+            win_path.as_str(),
+            ATSPI_COMPONENT_IFACE,
+        )
+        .await
+        {
+            let (x, y, w, h): (i32, i32, i32, i32) = comp
+                .call("GetExtents", &(ATSPI_COORD_SCREEN,))
+                .await
+                .unwrap_or((0, 0, 0, 0));
+            Rect {
+                x,
+                y,
+                width: w.max(0) as u32,
+                height: h.max(0) as u32,
+            }
+        } else {
+            Rect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            }
+        };
+
+        let id = stable_window_id(&win_bus, win_path.as_str());
+        found.push((
+            WindowRef::Atspi {
+                bus_name: win_bus,
+                object_path: win_path.to_string(),
+            },
+            WindowInfo {
+                id,
+                title,
+                app_id: app_name.clone(),
+                frame,
+                is_focused,
+            },
+        ));
+    }
+    found
 }
 
 pub fn has_atspi_state(states: &[u32], state_id: usize) -> bool {

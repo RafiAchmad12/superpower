@@ -42,6 +42,66 @@ pub struct Rect {
     pub height: u32,
 }
 
+/// Converts physical screenshot pixel coordinates into logical compositor coordinates
+/// for HiDPI / fractional scaling and multi-monitor offsets.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CoordMapper {
+    pub logical_origin_x: f64,
+    pub logical_origin_y: f64,
+    pub logical_width: f64,
+    pub logical_height: f64,
+}
+
+impl CoordMapper {
+    pub fn from_logical_bounds(origin_x: i32, origin_y: i32, width: u32, height: u32) -> Self {
+        Self {
+            logical_origin_x: f64::from(origin_x),
+            logical_origin_y: f64::from(origin_y),
+            logical_width: f64::from(width),
+            logical_height: f64::from(height),
+        }
+    }
+
+    /// Maps screenshot `(px_x, px_y)` to logical compositor coordinates given the
+    /// captured screenshot's `(phys_w, phys_h)`. Falls back to identity if dimensions are unknown.
+    pub fn screenshot_to_logical(
+        &self,
+        px_x: f64,
+        px_y: f64,
+        phys_dims: Option<(u32, u32)>,
+    ) -> (f64, f64) {
+        let Some((phys_w, phys_h)) = phys_dims else {
+            return (self.logical_origin_x + px_x, self.logical_origin_y + px_y);
+        };
+        if phys_w == 0 || phys_h == 0 || self.logical_width <= 0.0 || self.logical_height <= 0.0 {
+            return (px_x, px_y);
+        }
+        let lx = self.logical_origin_x + px_x * (self.logical_width / f64::from(phys_w));
+        let ly = self.logical_origin_y + px_y * (self.logical_height / f64::from(phys_h));
+        (lx, ly)
+    }
+}
+
+#[cfg(test)]
+mod coord_tests {
+    use super::*;
+
+    #[test]
+    fn maps_hidpi_screenshot_pixels_to_logical_coords() {
+        // 2x HiDPI monitor: physical 2880x1800 -> logical 1440x900 at origin (0, 0).
+        let mapper = CoordMapper::from_logical_bounds(0, 0, 1440, 900);
+        let (lx, ly) = mapper.screenshot_to_logical(1000.0, 500.0, Some((2880, 1800)));
+        assert!((lx - 500.0).abs() < 1e-6);
+        assert!((ly - 250.0).abs() < 1e-6);
+
+        // 150% fractional scaling with multi-monitor X offset.
+        let offset_mapper = CoordMapper::from_logical_bounds(1920, 0, 1280, 720);
+        let (ox, oy) = offset_mapper.screenshot_to_logical(960.0, 540.0, Some((1920, 1080)));
+        assert!((ox - 2560.0).abs() < 1e-6);
+        assert!((oy - 360.0).abs() < 1e-6);
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum ImageFormat {
@@ -51,7 +111,7 @@ pub enum ImageFormat {
     Webp,
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum MouseButton {
     #[default]

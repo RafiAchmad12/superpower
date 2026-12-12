@@ -11,13 +11,18 @@ use crate::backend::traits::{BackendError, KeyModifier};
 pub const EVDEV_LEFTCTRL: u32 = 29;
 pub const EVDEV_LEFTSHIFT: u32 = 42;
 pub const EVDEV_LEFTALT: u32 = 56;
+pub const EVDEV_RIGHTALT: u32 = 100;
 pub const EVDEV_LEFTMETA: u32 = 125;
 
-/// Resolved evdev keystroke with optional Shift modifier.
+/// XKB Mod5 / Level3 (AltGr) mask bit.
+const MOD_MASK_LEVEL3: u32 = 0x80;
+
+/// Resolved evdev keystroke with optional Shift / AltGr modifiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResolvedKey {
     pub evdev_code: u32,
     pub needs_shift: bool,
+    pub needs_altgr: bool,
 }
 
 /// Inverted XKB lookup table mapping keysyms/chars/names to evdev keycodes.
@@ -45,8 +50,17 @@ impl KeyMapLookup {
         let table = keymap.to_builder().build_lookup_table();
         let mut by_keysym = HashMap::new();
 
-        // Check unshifted first so base keys win over shifted equivalents.
-        for (mods, needs_shift) in [(ModifierMask::NONE, false), (ModifierMask::SHIFT, true)] {
+        // Check unshifted -> Shift -> Level3 (AltGr) -> Shift+Level3 so base keys win.
+        for (mods, needs_shift, needs_altgr) in [
+            (ModifierMask::NONE, false, false),
+            (ModifierMask::SHIFT, true, false),
+            (ModifierMask(MOD_MASK_LEVEL3), false, true),
+            (
+                ModifierMask(ModifierMask::SHIFT.0 | MOD_MASK_LEVEL3),
+                true,
+                true,
+            ),
+        ] {
             for x11_kc in 8..=255u32 {
                 let kc = Keycode::from_x11(x11_kc);
                 let evdev_code = kc.to_evdev();
@@ -54,6 +68,7 @@ impl KeyMapLookup {
                     by_keysym.entry(prop.keysym().0).or_insert(ResolvedKey {
                         evdev_code,
                         needs_shift,
+                        needs_altgr,
                     });
                 }
             }
@@ -162,6 +177,7 @@ impl KeyMapLookup {
                     ResolvedKey {
                         evdev_code,
                         needs_shift,
+                        needs_altgr: false,
                     },
                 );
             }
@@ -171,6 +187,7 @@ impl KeyMapLookup {
                     ResolvedKey {
                         evdev_code,
                         needs_shift,
+                        needs_altgr: false,
                     },
                 );
             }

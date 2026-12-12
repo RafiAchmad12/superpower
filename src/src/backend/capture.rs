@@ -8,8 +8,13 @@ use std::{
 };
 
 use ashpd::desktop::screenshot::Screenshot;
-use image::{DynamicImage, RgbaImage};
-use tokio::{io::AsyncReadExt, process::Command, sync::RwLock};
+use image::{DynamicImage, RgbImage};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+    process::Command,
+    sync::{Mutex, RwLock},
+    task::AbortHandle,
+};
 
 use crate::{
     backend::traits::{BackendError, BoxFuture, CapturedFrame, ImageFormat, Rect, ScreenCapture},
@@ -23,11 +28,22 @@ struct CachedFrame {
     source: &'static str,
 }
 
-/// Captures frames from a persistent PipeWire GStreamer stream when available,
+/// Captures frames from a persistent PipeWire GStreamer (`pnmenc`) stream when available,
 /// falling back transparently to `org.freedesktop.portal.Screenshot`.
 pub struct PortalScreenCapture {
     latest: Arc<RwLock<Option<CachedFrame>>>,
     last_returned_hash: AtomicU64,
+    stream_task: Mutex<Option<AbortHandle>>,
+}
+
+impl Drop for PortalScreenCapture {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.stream_task.try_lock()
+            && let Some(handle) = guard.take()
+        {
+            handle.abort();
+        }
+    }
 }
 
 impl PortalScreenCapture {
@@ -35,37 +51,41 @@ impl PortalScreenCapture {
         Self {
             latest: Arc::new(RwLock::new(None)),
             last_returned_hash: AtomicU64::new(0),
+            stream_task: Mutex::new(None),
         }
     }
 
-    /// Starts a background PipeWire frame reader using `gst-launch-1.0` + `pipewiresrc`
-    /// when `gst-launch-1.0` and stream geometry are available.
-    pub fn start_pipewire_stream(
-        &self,
-        pipewire_fd: OwnedFd,
-        node_id: u32,
-        width: u32,
-        height: u32,
-    ) {
-        if width == 0 || height == 0 {
-            tracing::warn!("PipeWire stream missing dimensions; using portal screenshot fallback");
-            return;
-        }
+    /// Starts a background PipeWire frame reader using `gst-launch-1.0` + `pipewiresrc` + `pnmenc`
+    /// so physical dimensions and monitor changes are handled dynamically without orphaned processes.
+    pub async fn start_pipewire_stream(&self, pipewire_fd: OwnedFd, node_id: u32) {
         if !gst_pipewire_available() {
             tracing::info!(
-                "gst-launch-1.0/pipewiresrc unavailable; using portal screenshot capture"
+                "gst-launch-1.0/pipewiresrc/pnmenc unavailable; using portal screenshot capture"
             );
             return;
         }
 
+        let mut task_guard = self.stream_task.lock().await;
+        if let Some(prev) = task_guard.take() {
+            prev.abort();
+        }
+
         let latest = Arc::clone(&self.latest);
-        tokio::spawn(async move {
-            if let Err(err) =
-                run_gst_pipewire_reader(pipewire_fd, node_id, width, height, latest).await
-            {
+        let handle = tokio::spawn(async move {
+            if let Err(err) = run_gst_pipewire_reader(pipewire_fd, node_id, latest).await {
                 tracing::warn!(error = %err, "PipeWire GStreamer stream stopped; falling back to portal screenshot");
             }
         });
+        *task_guard = Some(handle.abort_handle());
+    }
+
+    /// Returns the latest captured frame's physical `(width, height)`, if available.
+    pub async fn latest_physical_size(&self) -> Option<(u32, u32)> {
+        self.latest
+            .read()
+            .await
+            .as_ref()
+            .map(|f| (f.image.width(), f.image.height()))
     }
 
     /// Captures the full desktop as an encoded frame after optionally running an image transform
@@ -124,7 +144,8 @@ impl PortalScreenCapture {
         let timeout = tokio::time::Duration::from_millis(timeout_ms.clamp(100, 30_000));
         let stable_needed = tokio::time::Duration::from_millis(stable_ms.clamp(100, 5_000));
 
-        let mut last_hash = self.acquire_frame().await?.hash;
+        let initial = self.acquire_frame().await?;
+        let mut last_hash = initial.hash;
         let mut unchanged_since = tokio::time::Instant::now();
 
         loop {
@@ -134,7 +155,14 @@ impl PortalScreenCapture {
             if start.elapsed() >= timeout {
                 return Ok(false);
             }
-            tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+            let is_streaming = self
+                .latest
+                .read()
+                .await
+                .as_ref()
+                .is_some_and(|f| f.source == "pipewire-stream");
+            let poll_ms = if is_streaming { 100 } else { 600 };
+            tokio::time::sleep(tokio::time::Duration::from_millis(poll_ms)).await;
             let current_hash = self.acquire_frame().await?.hash;
             if current_hash != last_hash {
                 last_hash = current_hash;
@@ -236,7 +264,10 @@ impl ScreenCapture for PortalScreenCapture {
 
 fn gst_pipewire_available() -> bool {
     std::process::Command::new("sh")
-        .args(["-c", "command -v gst-launch-1.0 >/dev/null 2>&1 && gst-inspect-1.0 pipewiresrc >/dev/null 2>&1"])
+        .args([
+            "-c",
+            "command -v gst-launch-1.0 >/dev/null 2>&1 && gst-inspect-1.0 pipewiresrc >/dev/null 2>&1 && gst-inspect-1.0 pnmenc >/dev/null 2>&1",
+        ])
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
@@ -245,15 +276,11 @@ fn gst_pipewire_available() -> bool {
 async fn run_gst_pipewire_reader(
     pipewire_fd: OwnedFd,
     node_id: u32,
-    width: u32,
-    height: u32,
     latest: Arc<RwLock<Option<CachedFrame>>>,
 ) -> Result<(), BackendError> {
     let raw_fd = pipewire_fd.as_raw_fd();
-    // Clear FD_CLOEXEC so gst-launch-1.0 inherits the PipeWire remote FD.
     clear_cloexec(raw_fd)?;
 
-    let caps = format!("video/x-raw,format=RGBA,width={width},height={height}");
     let mut child = Command::new("gst-launch-1.0")
         .args([
             "-q",
@@ -264,46 +291,101 @@ async fn run_gst_pipewire_reader(
             "!",
             "videoconvert",
             "!",
-            &caps,
+            "video/x-raw,format=RGB",
+            "!",
+            "pnmenc",
             "!",
             "fdsink",
             "fd=1",
         ])
+        .kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| BackendError::Unavailable(format!("spawning gst-launch-1.0: {e}")))?;
 
-    // Parent can close its duplicate once child has spawned.
+    // Parent closes its duplicate once child has spawned.
     drop(pipewire_fd);
 
-    let mut stdout = child
+    let stdout = child
         .stdout
         .take()
         .ok_or_else(|| BackendError::Internal("gst-launch-1.0 missing stdout pipe".into()))?;
+    let mut reader = BufReader::new(stdout);
 
-    let frame_len = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|px| px.checked_mul(4))
-        .ok_or_else(|| BackendError::Internal("frame dimensions overflow".into()))?;
-
-    let mut buf = vec![0u8; frame_len];
     loop {
-        if let Err(err) = stdout.read_exact(&mut buf).await {
-            let _ = child.kill().await;
-            return Err(BackendError::Unavailable(format!(
-                "PipeWire stream EOF: {err}"
-            )));
-        }
-        let hash = fast_frame_hash(&buf, width, height);
-        if let Some(rgba) = RgbaImage::from_raw(width, height, buf.clone()) {
-            *latest.write().await = Some(CachedFrame {
-                image: DynamicImage::ImageRgba8(rgba),
-                hash,
-                source: "pipewire-stream",
-            });
+        match read_ppm_frame(&mut reader).await {
+            Ok((width, height, rgb)) => {
+                let hash = fast_frame_hash(&rgb, width, height);
+                if let Some(img) = RgbImage::from_raw(width, height, rgb) {
+                    *latest.write().await = Some(CachedFrame {
+                        image: DynamicImage::ImageRgb8(img),
+                        hash,
+                        source: "pipewire-stream",
+                    });
+                }
+            }
+            Err(err) => {
+                let _ = child.kill().await;
+                return Err(err);
+            }
         }
     }
+}
+
+/// Parses a binary P6 PPM frame from an async buffered reader.
+pub async fn read_ppm_frame<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> Result<(u32, u32, Vec<u8>), BackendError> {
+    let mut tokens = Vec::with_capacity(4);
+    let mut line = String::new();
+
+    while tokens.len() < 4 {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .await
+            .map_err(|e| BackendError::Unavailable(format!("PipeWire PPM read: {e}")))?;
+        if n == 0 {
+            return Err(BackendError::Unavailable("PipeWire stream EOF".into()));
+        }
+        let clean = line.split('#').next().unwrap_or("");
+        for tok in clean.split_whitespace() {
+            tokens.push(tok.to_string());
+        }
+    }
+
+    if tokens[0] != "P6" {
+        return Err(BackendError::Internal(format!(
+            "expected P6 PPM header, got '{}'",
+            tokens[0]
+        )));
+    }
+    let width: u32 = tokens[1]
+        .parse()
+        .map_err(|e| BackendError::Internal(format!("invalid PPM width: {e}")))?;
+    let height: u32 = tokens[2]
+        .parse()
+        .map_err(|e| BackendError::Internal(format!("invalid PPM height: {e}")))?;
+    let maxval: u32 = tokens[3]
+        .parse()
+        .map_err(|e| BackendError::Internal(format!("invalid PPM maxval: {e}")))?;
+    if maxval != 255 || width == 0 || height == 0 {
+        return Err(BackendError::Internal(format!(
+            "unsupported PPM parameters {width}x{height} max={maxval}"
+        )));
+    }
+
+    let payload_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| BackendError::Internal("PPM frame dimensions overflow".into()))?;
+    let mut rgb = vec![0u8; payload_len];
+    reader
+        .read_exact(&mut rgb)
+        .await
+        .map_err(|e| BackendError::Unavailable(format!("PipeWire PPM payload EOF: {e}")))?;
+    Ok((width, height, rgb))
 }
 
 fn clear_cloexec(fd: i32) -> Result<(), BackendError> {
@@ -373,5 +455,15 @@ mod tests {
             std::path::PathBuf::from("/home/rafi/Pictures/My Shot#1.png")
         );
         assert!(file_uri_to_path("https://example.com/a.png").is_err());
+    }
+
+    #[tokio::test]
+    async fn parses_binary_p6_ppm_frames() {
+        let mut payload = b"P6\n# gstreamer\n2 2\n255\n".to_vec();
+        payload.extend_from_slice(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]);
+        let mut reader = BufReader::new(&payload[..]);
+        let (w, h, rgb) = read_ppm_frame(&mut reader).await.unwrap();
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(rgb.len(), 12);
     }
 }

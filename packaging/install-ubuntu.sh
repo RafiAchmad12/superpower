@@ -14,6 +14,7 @@ if command -v apt-get >/dev/null 2>&1; then
     pipewire \
     gstreamer1.0-pipewire \
     gstreamer1.0-plugins-base \
+    gstreamer1.0-plugins-good \
     tesseract-ocr \
     wl-clipboard
 fi

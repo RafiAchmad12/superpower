@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     io::Read,
     os::unix::net::UnixStream,
     sync::{
@@ -17,11 +18,10 @@ use reis::{
 use tokio::sync::{Mutex, Notify};
 
 use crate::backend::{
-    keymap::{EVDEV_LEFTSHIFT, KeyMapLookup, modifier_to_evdev},
-    traits::{BackendError, BoxFuture, InputDriver, KeyModifier, MouseButton},
+    keymap::{EVDEV_LEFTSHIFT, EVDEV_RIGHTALT, KeyMapLookup, modifier_to_evdev},
+    traits::{BackendError, BoxFuture, CoordMapper, InputDriver, KeyModifier, MouseButton},
 };
 
-#[derive(Default)]
 struct EiDevices {
     connection: Option<Connection>,
     pointer_abs_dev: Option<(Device, ei::PointerAbsolute)>,
@@ -29,15 +29,36 @@ struct EiDevices {
     scroll_dev: Option<(Device, ei::Scroll)>,
     keyboard_dev: Option<(Device, ei::Keyboard)>,
     keymap: KeyMapLookup,
+    logical_bounds: Option<CoordMapper>,
+    pressed_buttons: HashSet<MouseButton>,
     paused: bool,
     disconnected: bool,
+}
+
+impl Default for EiDevices {
+    fn default() -> Self {
+        Self {
+            connection: None,
+            pointer_abs_dev: None,
+            button_dev: None,
+            scroll_dev: None,
+            keyboard_dev: None,
+            keymap: KeyMapLookup::default(),
+            logical_bounds: None,
+            pressed_buttons: HashSet::new(),
+            // EIS devices start paused until the server emits `DeviceResumed`.
+            paused: true,
+            disconnected: false,
+        }
+    }
 }
 
 impl EiDevices {
     fn is_ready(&self) -> bool {
         self.connection.is_some()
-            && (self.pointer_abs_dev.is_some() || self.keyboard_dev.is_some())
+            && !self.paused
             && !self.disconnected
+            && (self.pointer_abs_dev.is_some() || self.keyboard_dev.is_some())
     }
 }
 
@@ -116,6 +137,15 @@ impl EiInputDriver {
                             Ok(EiEvent::DeviceAdded(evt)) => {
                                 let mut guard = bg_state.lock().await;
                                 if let Some(pa) = evt.device.interface::<ei::PointerAbsolute>() {
+                                    if let Some(region) = evt.device.regions().first() {
+                                        guard.logical_bounds =
+                                            Some(CoordMapper::from_logical_bounds(
+                                                region.x as i32,
+                                                region.y as i32,
+                                                region.width,
+                                                region.height,
+                                            ));
+                                    }
                                     guard.pointer_abs_dev = Some((evt.device.clone(), pa));
                                 }
                                 if let Some(btn) = evt.device.interface::<ei::Button>() {
@@ -140,6 +170,7 @@ impl EiInputDriver {
                             Ok(EiEvent::DevicePaused(_)) => {
                                 let mut guard = bg_state.lock().await;
                                 guard.paused = true;
+                                guard.pressed_buttons.clear();
                                 tracing::info!("EIS devices paused by compositor/user");
                                 bg_notify.notify_waiters();
                             }
@@ -173,8 +204,8 @@ impl EiInputDriver {
             .await
             .map_err(|_| BackendError::Internal("EIS handshake thread exited early".into()))??;
 
-        // Wait briefly for initial seat/device negotiation before returning.
-        let deadline = tokio::time::sleep(Duration::from_secs(3));
+        // Wait until devices are added AND resumed (`DeviceResumed`).
+        let deadline = tokio::time::sleep(Duration::from_secs(4));
         tokio::pin!(deadline);
         loop {
             {
@@ -191,7 +222,7 @@ impl EiInputDriver {
             tokio::select! {
                 () = ready_notify.notified() => {}
                 () = &mut deadline => {
-                    return Err(BackendError::Unavailable("timed out waiting for EIS devices".into()));
+                    return Err(BackendError::Unavailable("timed out waiting for resumed EIS devices".into()));
                 }
             }
         }
@@ -208,10 +239,20 @@ impl EiInputDriver {
         self.sequence.fetch_add(1, Ordering::Relaxed) as u32
     }
 
+    /// Returns the compositor logical region reported by the EIS pointer device, if any.
+    pub async fn logical_bounds(&self) -> Option<CoordMapper> {
+        self.state.lock().await.logical_bounds
+    }
+
     async fn move_abs_internal(&self, x: f64, y: f64) -> Result<(), BackendError> {
         let guard = self.state.lock().await;
         if guard.disconnected {
             return Err(BackendError::Unavailable("EIS connection closed".into()));
+        }
+        if guard.paused {
+            return Err(BackendError::PermissionDenied(
+                "EIS input paused by user/compositor".into(),
+            ));
         }
         let conn = guard
             .connection
@@ -236,18 +277,31 @@ impl EiInputDriver {
     }
 
     async fn button_event(&self, button: MouseButton, pressed: bool) -> Result<(), BackendError> {
-        let guard = self.state.lock().await;
+        let mut guard = self.state.lock().await;
         if guard.disconnected {
             return Err(BackendError::Unavailable("EIS connection closed".into()));
+        }
+        if guard.paused && pressed {
+            return Err(BackendError::PermissionDenied(
+                "EIS input paused by user/compositor".into(),
+            ));
         }
         let conn = guard
             .connection
             .as_ref()
-            .ok_or_else(|| BackendError::Unavailable("EIS not connected".into()))?;
+            .ok_or_else(|| BackendError::Unavailable("EIS not connected".into()))?
+            .clone();
         let (dev, btn) = guard
             .button_dev
             .as_ref()
-            .ok_or_else(|| BackendError::Unavailable("no EIS button device".into()))?;
+            .ok_or_else(|| BackendError::Unavailable("no EIS button device".into()))?
+            .clone();
+
+        if pressed {
+            guard.pressed_buttons.insert(button);
+        } else {
+            guard.pressed_buttons.remove(&button);
+        }
 
         let serial = conn.serial();
         let state = if pressed {
@@ -268,6 +322,11 @@ impl EiInputDriver {
         let guard = self.state.lock().await;
         if guard.disconnected {
             return Err(BackendError::Unavailable("EIS connection closed".into()));
+        }
+        if guard.paused && pressed {
+            return Err(BackendError::PermissionDenied(
+                "EIS input paused by user/compositor".into(),
+            ));
         }
         let conn = guard
             .connection
@@ -291,6 +350,27 @@ impl EiInputDriver {
         conn.flush()
             .map_err(|e| BackendError::Internal(format!("EIS flush: {e}")))?;
         Ok(())
+    }
+
+    async fn tap_evdev(&self, evdev_code: u32) -> Result<(), BackendError> {
+        self.send_key(evdev_code, true).await?;
+        self.send_key(evdev_code, false).await
+    }
+
+    async fn type_unicode_hex(&self, ch: char) -> Result<(), BackendError> {
+        let hex = format!("{:x}", ch as u32);
+        self.press_keys("ctrl+shift+u", 1).await?;
+        for digit in hex.chars() {
+            let key = {
+                let guard = self.state.lock().await;
+                guard.keymap.resolve_char(digit)
+            }
+            .ok_or_else(|| {
+                BackendError::Internal(format!("hex key '{digit}' missing in keymap"))
+            })?;
+            self.tap_evdev(key.evdev_code).await?;
+        }
+        self.press_keys("Return", 1).await
     }
 
     async fn with_modifiers(
@@ -358,13 +438,15 @@ impl InputDriver for EiInputDriver {
         Box::pin(async move {
             self.move_abs_internal(start_x, start_y).await?;
             self.button_event(button, true).await?;
-            // Interpolate drag steps so compositors and toolkits recognize smooth drags.
             const STEPS: usize = 12;
             for step in 1..=STEPS {
                 let t = step as f64 / STEPS as f64;
                 let ix = start_x + (end_x - start_x) * t;
                 let iy = start_y + (end_y - start_y) * t;
-                self.move_abs_internal(ix, iy).await?;
+                if let Err(err) = self.move_abs_internal(ix, iy).await {
+                    let _ = self.button_event(button, false).await;
+                    return Err(err);
+                }
                 tokio::time::sleep(Duration::from_millis(12)).await;
             }
             self.button_event(button, false).await?;
@@ -396,6 +478,14 @@ impl InputDriver for EiInputDriver {
                 self.move_abs_internal(x, y).await?;
             }
             let guard = self.state.lock().await;
+            if guard.disconnected {
+                return Err(BackendError::Unavailable("EIS connection closed".into()));
+            }
+            if guard.paused {
+                return Err(BackendError::PermissionDenied(
+                    "EIS input paused by user/compositor".into(),
+                ));
+            }
             let conn = guard
                 .connection
                 .as_ref()
@@ -407,7 +497,6 @@ impl InputDriver for EiInputDriver {
 
             let serial = conn.serial();
             dev.device().start_emulating(self.next_seq(), serial);
-            // EIS discrete scroll uses 120 units per wheel detent.
             scr.scroll_discrete(horizontal.saturating_mul(120), vertical.saturating_mul(120));
             dev.device().frame(serial, now_micros());
             dev.device().stop_emulating(serial);
@@ -428,28 +517,28 @@ impl InputDriver for EiInputDriver {
     fn type_text(&self, text: &str) -> BoxFuture<'_, ()> {
         let owned = text.to_string();
         Box::pin(async move {
-            let resolved: Vec<_> = {
-                let guard = self.state.lock().await;
-                let mut keys = Vec::with_capacity(owned.len());
-                for ch in owned.chars() {
-                    let k = guard.keymap.resolve_char(ch).ok_or_else(|| {
-                        BackendError::InvalidTarget(format!(
-                            "character '{ch}' not present in active keymap (use clipboard paste)"
-                        ))
-                    })?;
-                    keys.push(k);
-                }
-                keys
-            };
+            for ch in owned.chars() {
+                let resolved = {
+                    let guard = self.state.lock().await;
+                    guard.keymap.resolve_char(ch)
+                };
 
-            for k in resolved {
-                if k.needs_shift {
-                    self.send_key(EVDEV_LEFTSHIFT, true).await?;
-                }
-                self.send_key(k.evdev_code, true).await?;
-                self.send_key(k.evdev_code, false).await?;
-                if k.needs_shift {
-                    self.send_key(EVDEV_LEFTSHIFT, false).await?;
+                if let Some(k) = resolved {
+                    if k.needs_altgr {
+                        self.send_key(EVDEV_RIGHTALT, true).await?;
+                    }
+                    if k.needs_shift {
+                        self.send_key(EVDEV_LEFTSHIFT, true).await?;
+                    }
+                    self.tap_evdev(k.evdev_code).await?;
+                    if k.needs_shift {
+                        self.send_key(EVDEV_LEFTSHIFT, false).await?;
+                    }
+                    if k.needs_altgr {
+                        self.send_key(EVDEV_RIGHTALT, false).await?;
+                    }
+                } else {
+                    self.type_unicode_hex(ch).await?;
                 }
             }
             Ok(())
@@ -468,9 +557,14 @@ impl InputDriver for EiInputDriver {
             }
 
             self.with_modifiers(&mods, true).await?;
+            if resolved.needs_altgr {
+                self.send_key(EVDEV_RIGHTALT, true).await?;
+            }
             for _ in 0..repeat.max(1) {
-                self.send_key(resolved.evdev_code, true).await?;
-                self.send_key(resolved.evdev_code, false).await?;
+                self.tap_evdev(resolved.evdev_code).await?;
+            }
+            if resolved.needs_altgr {
+                self.send_key(EVDEV_RIGHTALT, false).await?;
             }
             self.with_modifiers(&mods, false).await?;
             Ok(())
@@ -509,7 +603,6 @@ fn read_keymap_fd(
     let mut buf = vec![0u8; size as usize];
     file.read_exact(&mut buf)
         .map_err(|e| BackendError::Internal(format!("reading keymap fd: {e}")))?;
-    // Trim trailing NUL byte often included in XKB keymap FDs.
     while buf.last() == Some(&0) {
         buf.pop();
     }

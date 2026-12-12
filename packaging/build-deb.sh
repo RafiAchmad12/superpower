@@ -24,7 +24,7 @@ Section: utils
 Priority: optional
 Architecture: ${ARCH}
 Maintainer: Superpower Contributors <noreply@example.com>
-Recommends: xdg-desktop-portal-gnome, pipewire, gstreamer1.0-pipewire, gstreamer1.0-plugins-base, tesseract-ocr, wl-clipboard
+Recommends: xdg-desktop-portal-gnome, pipewire, gstreamer1.0-pipewire, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, tesseract-ocr, wl-clipboard
 Description: Cross-distro Wayland desktop automation MCP server
  Provides AI agents with reliable, token-efficient Ubuntu/Wayland desktop
  automation via 1-time XDG RemoteDesktop persistence, libei, AT-SPI2 semantic
