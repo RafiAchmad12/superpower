@@ -56,6 +56,8 @@ pub struct HealthStatus {
     pub config_dir: String,
     pub has_restore_token: bool,
     pub portal_connected: bool,
+    pub paused_by_user: bool,
+    pub read_only_policy: bool,
     pub capabilities_ready: Vec<String>,
     pub capabilities_pending: Vec<String>,
 }
@@ -149,6 +151,7 @@ impl SuperpowerServer {
     }
 
     pub(crate) async fn exec_click(&self, params: ClickParams) -> Result<String, ErrorData> {
+        self.backend.guard_mutation().await?;
         let (_, input) = self.backend.ensure_session().await?;
         let button = params.button.unwrap_or(MouseButton::Left);
         let count = params.count.unwrap_or(1).clamp(1, 3);
@@ -163,12 +166,14 @@ impl SuperpowerServer {
         &self,
         params: MovePointerParams,
     ) -> Result<String, ErrorData> {
+        self.backend.guard_mutation().await?;
         let (_, input) = self.backend.ensure_session().await?;
         input.move_pointer(params.x, params.y).await?;
         Ok(format!("Moved pointer to ({}, {})", params.x, params.y))
     }
 
     pub(crate) async fn exec_drag(&self, params: DragParams) -> Result<String, ErrorData> {
+        self.backend.guard_mutation().await?;
         let (_, input) = self.backend.ensure_session().await?;
         let button = params.button.unwrap_or(MouseButton::Left);
         input
@@ -190,6 +195,7 @@ impl SuperpowerServer {
         &self,
         params: MouseButtonParams,
     ) -> Result<String, ErrorData> {
+        self.backend.guard_mutation().await?;
         let (_, input) = self.backend.ensure_session().await?;
         let button = params.button.unwrap_or(MouseButton::Left);
         input.mouse_down(button, params.x.zip(params.y)).await?;
@@ -200,6 +206,7 @@ impl SuperpowerServer {
         &self,
         params: MouseButtonParams,
     ) -> Result<String, ErrorData> {
+        self.backend.guard_mutation().await?;
         let (_, input) = self.backend.ensure_session().await?;
         let button = params.button.unwrap_or(MouseButton::Left);
         input.mouse_up(button, params.x.zip(params.y)).await?;
@@ -207,6 +214,7 @@ impl SuperpowerServer {
     }
 
     pub(crate) async fn exec_scroll(&self, params: ScrollParams) -> Result<String, ErrorData> {
+        self.backend.guard_mutation().await?;
         let (_, input) = self.backend.ensure_session().await?;
         input
             .scroll(
@@ -219,9 +227,11 @@ impl SuperpowerServer {
     }
 
     pub(crate) async fn exec_type_text(&self, params: TypeTextParams) -> Result<String, ErrorData> {
+        self.backend.guard_mutation().await?;
         if let Some(win_id) = params.target_window {
             self.backend.windows().ensure_focused(win_id).await?;
         }
+        self.backend.guard_focused_window().await?;
         let (_, input) = self.backend.ensure_session().await?;
         input.type_text(&params.text).await?;
         Ok("Typed text".to_string())
@@ -231,9 +241,11 @@ impl SuperpowerServer {
         &self,
         params: PressKeysParams,
     ) -> Result<String, ErrorData> {
+        self.backend.guard_mutation().await?;
         if let Some(win_id) = params.target_window {
             self.backend.windows().ensure_focused(win_id).await?;
         }
+        self.backend.guard_focused_window().await?;
         let (_, input) = self.backend.ensure_session().await?;
         let repeat = params.repeat.unwrap_or(1).clamp(1, 50);
         input.press_keys(&params.keys, repeat).await?;
@@ -241,6 +253,8 @@ impl SuperpowerServer {
     }
 
     pub(crate) async fn exec_hold_keys(&self, params: HoldKeysParams) -> Result<String, ErrorData> {
+        self.backend.guard_mutation().await?;
+        self.backend.guard_focused_window().await?;
         let (_, input) = self.backend.ensure_session().await?;
         input.hold_keys(&params.keys, params.seconds).await?;
         Ok(format!(
@@ -254,6 +268,7 @@ impl SuperpowerServer {
         &self,
         params: SetClipboardParams,
     ) -> Result<String, ErrorData> {
+        self.backend.guard_mutation().await?;
         let _ = self.backend.ensure_session().await;
         self.backend.clipboard().set_text(&params.text).await?;
         Ok("Clipboard updated".to_string())
@@ -263,6 +278,7 @@ impl SuperpowerServer {
         &self,
         params: WindowIdParams,
     ) -> Result<String, ErrorData> {
+        self.backend.guard_mutation().await?;
         self.backend
             .windows()
             .activate_window(params.window)
@@ -274,6 +290,7 @@ impl SuperpowerServer {
         &self,
         params: ClickElementParams,
     ) -> Result<String, ErrorData> {
+        self.backend.guard_mutation().await?;
         let el = self
             .backend
             .inspector()
@@ -290,6 +307,7 @@ impl SuperpowerServer {
             })?;
 
         let _ = self.backend.windows().ensure_focused(el.window_id).await;
+        self.backend.guard_focused_window().await?;
         let button = params.button.unwrap_or(MouseButton::Left);
         let count = params.count.unwrap_or(1).clamp(1, 3);
 
@@ -315,6 +333,7 @@ impl SuperpowerServer {
     }
 
     pub(crate) async fn exec_type_into(&self, params: TypeIntoParams) -> Result<String, ErrorData> {
+        self.backend.guard_mutation().await?;
         let el = self
             .backend
             .inspector()
@@ -330,7 +349,9 @@ impl SuperpowerServer {
                 )
             })?;
 
+        self.backend.guard_element_typing(&el)?;
         let _ = self.backend.windows().ensure_focused(el.window_id).await;
+        self.backend.guard_focused_window().await?;
         let (_, input) = self.backend.ensure_session().await?;
         let (cx, cy) = el.center();
         input.click(cx, cy, MouseButton::Left, 1, &[]).await?;
@@ -541,12 +562,14 @@ impl SuperpowerServer {
         let status = HealthStatus {
             server: env!("CARGO_PKG_NAME").to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
-            milestone: "Milestone 4 (OCR visual fallback, smart waits & batch actions)".to_string(),
+            milestone: "Milestone 5 (safety guardrails & 1-click E2E setup)".to_string(),
             session_type: std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".into()),
             desktop: std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| "unknown".into()),
             config_dir: self.paths.config_dir.display().to_string(),
             has_restore_token,
             portal_connected: self.backend.is_connected().await,
+            paused_by_user: self.backend.is_paused().await,
+            read_only_policy: self.backend.policy().read_only,
             capabilities_ready: vec![
                 "stdio_mcp".into(),
                 "persistent_state_store".into(),
@@ -559,11 +582,9 @@ impl SuperpowerServer {
                 "focus_guards_and_som".into(),
                 "local_ocr_find_text".into(),
                 "smart_waits_and_batch_actions".into(),
-            ],
-            capabilities_pending: vec![
                 "safety_guardrails_and_human_override".into(),
-                "e2e_packaging".into(),
             ],
+            capabilities_pending: vec!["e2e_packaging".into()],
         };
         Json(status)
     }
@@ -825,6 +846,7 @@ impl SuperpowerServer {
         &self,
         Parameters(params): Parameters<SetWindowFrameParams>,
     ) -> Result<CallToolResult, ErrorData> {
+        self.backend.guard_mutation().await?;
         let rect = self
             .backend
             .windows()
@@ -851,6 +873,7 @@ impl SuperpowerServer {
         &self,
         Parameters(params): Parameters<WindowIdParams>,
     ) -> Result<CallToolResult, ErrorData> {
+        self.backend.guard_mutation().await?;
         let _ = self.backend.ensure_session().await;
         self.backend.windows().close_window(params.window).await?;
         Ok(CallToolResult::success(vec![ContentBlock::text(format!(

@@ -8,11 +8,14 @@ use crate::{
         clipboard::DesktopClipboard,
         ei_input::EiInputDriver,
         portal_session::establish_portal_session,
-        traits::{BackendError, InputDriver},
+        traits::{BackendError, InputDriver, WindowManager},
         windows_gnome::UbuntuWindowManager,
     },
-    config::AppPaths,
-    perception::atspi_tree::AtspiInspector,
+    config::{AppPaths, SafetyPolicy},
+    perception::atspi_tree::{AtspiInspector, UiElement},
+    safety::guardrails::{
+        check_element_typing_allowed, check_mutation_allowed, check_window_allowed,
+    },
 };
 
 struct ActiveSession {
@@ -21,10 +24,11 @@ struct ActiveSession {
 }
 
 /// Coordinates lazy 1-time portal initialization and provides capture, input,
-/// window management, clipboard, and AT-SPI2 semantic inspection.
+/// window management, clipboard, safety guardrails, and AT-SPI2 semantic inspection.
 #[derive(Clone)]
 pub struct UbuntuBackend {
     paths: AppPaths,
+    policy: SafetyPolicy,
     session: Arc<Mutex<Option<ActiveSession>>>,
     clipboard: Arc<DesktopClipboard>,
     windows: Arc<UbuntuWindowManager>,
@@ -33,8 +37,10 @@ pub struct UbuntuBackend {
 
 impl UbuntuBackend {
     pub fn new(paths: AppPaths) -> Self {
+        let policy = paths.load_policy().unwrap_or_default();
         Self {
             paths,
+            policy,
             session: Arc::new(Mutex::new(None)),
             clipboard: Arc::new(DesktopClipboard::new()),
             windows: Arc::new(UbuntuWindowManager::new()),
@@ -97,5 +103,35 @@ impl UbuntuBackend {
 
     pub async fn is_connected(&self) -> bool {
         self.session.lock().await.is_some()
+    }
+
+    pub async fn is_paused(&self) -> bool {
+        let guard = self.session.lock().await;
+        match guard.as_ref() {
+            Some(active) => active.input.is_paused().await,
+            None => false,
+        }
+    }
+
+    pub fn policy(&self) -> &SafetyPolicy {
+        &self.policy
+    }
+
+    pub async fn guard_mutation(&self) -> Result<(), BackendError> {
+        let paused = self.is_paused().await;
+        check_mutation_allowed(&self.policy, paused)
+    }
+
+    pub async fn guard_focused_window(&self) -> Result<(), BackendError> {
+        if let Ok(windows) = self.windows.list_windows().await
+            && let Some(focused) = windows.iter().find(|w| w.is_focused)
+        {
+            check_window_allowed(&self.policy, focused)?;
+        }
+        Ok(())
+    }
+
+    pub fn guard_element_typing(&self, el: &UiElement) -> Result<(), BackendError> {
+        check_element_typing_allowed(&self.policy, el)
     }
 }

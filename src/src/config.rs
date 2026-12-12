@@ -10,6 +10,36 @@ use serde::{Deserialize, Serialize};
 
 const APP_DIR_NAME: &str = "superpower-mcp";
 const STATE_FILE_NAME: &str = "state.json";
+const POLICY_FILE_NAME: &str = "policy.json";
+
+/// Configurable safety guardrails for autonomous desktop control.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SafetyPolicy {
+    /// When true, blocks all mouse, keyboard, clipboard write, and window close/move actions.
+    pub read_only: bool,
+    /// Block typing into AT-SPI `password text` fields and polkit/authentication prompts.
+    pub block_password_fields: bool,
+    /// Pause automation automatically when the compositor pauses EIS (`DevicePaused`).
+    pub pause_on_human_override: bool,
+    /// Case-insensitive substrings of sensitive apps/window titles to block interaction with.
+    pub blocked_apps: Vec<String>,
+}
+
+impl Default for SafetyPolicy {
+    fn default() -> Self {
+        Self {
+            read_only: false,
+            block_password_fields: true,
+            pause_on_human_override: true,
+            blocked_apps: vec![
+                "1password".to_string(),
+                "bitwarden".to_string(),
+                "keepassxc".to_string(),
+            ],
+        }
+    }
+}
 
 /// Persistent runtime state stored locally (never committed to git).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -25,6 +55,7 @@ pub struct PersistedState {
 pub struct AppPaths {
     pub config_dir: PathBuf,
     pub state_file: PathBuf,
+    pub policy_file: PathBuf,
 }
 
 impl AppPaths {
@@ -46,10 +77,32 @@ impl AppPaths {
     pub fn from_base_dir(base_dir: &Path) -> Self {
         let config_dir = base_dir.join(APP_DIR_NAME);
         let state_file = config_dir.join(STATE_FILE_NAME);
+        let policy_file = config_dir.join(POLICY_FILE_NAME);
         Self {
             config_dir,
             state_file,
+            policy_file,
         }
+    }
+
+    /// Loads safety policy if present, or returns defaults when missing.
+    pub fn load_policy(&self) -> Result<SafetyPolicy> {
+        match fs::read_to_string(&self.policy_file) {
+            Ok(raw) => serde_json::from_str(&raw)
+                .with_context(|| format!("invalid JSON in {}", self.policy_file.display())),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(SafetyPolicy::default()),
+            Err(err) => Err(err).with_context(|| format!("reading {}", self.policy_file.display())),
+        }
+    }
+
+    /// Saves safety policy to disk, creating `config_dir` if needed.
+    pub fn save_policy(&self, policy: &SafetyPolicy) -> Result<()> {
+        fs::create_dir_all(&self.config_dir)
+            .with_context(|| format!("creating {}", self.config_dir.display()))?;
+        let pretty = serde_json::to_string_pretty(policy)?;
+        fs::write(&self.policy_file, format!("{pretty}\n"))
+            .with_context(|| format!("writing {}", self.policy_file.display()))?;
+        Ok(())
     }
 
     /// Loads persisted state if present, or returns defaults when missing.

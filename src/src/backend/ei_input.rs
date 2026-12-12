@@ -29,6 +29,7 @@ struct EiDevices {
     scroll_dev: Option<(Device, ei::Scroll)>,
     keyboard_dev: Option<(Device, ei::Keyboard)>,
     keymap: KeyMapLookup,
+    paused: bool,
     disconnected: bool,
 }
 
@@ -136,7 +137,16 @@ impl EiInputDriver {
                                     bg_notify.notify_waiters();
                                 }
                             }
+                            Ok(EiEvent::DevicePaused(_)) => {
+                                let mut guard = bg_state.lock().await;
+                                guard.paused = true;
+                                tracing::info!("EIS devices paused by compositor/user");
+                                bg_notify.notify_waiters();
+                            }
                             Ok(EiEvent::DeviceResumed(_)) => {
+                                let mut guard = bg_state.lock().await;
+                                guard.paused = false;
+                                tracing::info!("EIS devices resumed");
                                 bg_notify.notify_waiters();
                             }
                             Ok(EiEvent::Disconnected(_)) => {
@@ -302,6 +312,11 @@ impl EiInputDriver {
     /// Returns true if the EIS socket has disconnected.
     pub async fn is_disconnected(&self) -> bool {
         self.state.lock().await.disconnected
+    }
+
+    /// Returns true if the compositor paused emulated input due to user activity.
+    pub async fn is_paused(&self) -> bool {
+        self.state.lock().await.paused
     }
 }
 
