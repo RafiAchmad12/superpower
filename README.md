@@ -1,6 +1,6 @@
 # Superpower Desktop MCP (`superpower-mcp`)
 
-Cross-distro Wayland desktop automation MCP server built in **Rust**—designed for **Ubuntu GNOME Wayland** first with **1-time persistent permissions**, **AT-SPI2 semantic UI inspection**, **local OCR for custom-canvas apps** (Blender, CAD, editors, games), **smart waits**, and **token-efficient batching**.
+Cross-distro Wayland desktop automation MCP server built in **Rust**—supporting **Ubuntu GNOME Wayland** and **Kubuntu / KDE Plasma 6 (6.6/6.7)** with **1-time persistent permissions**, **AT-SPI2 semantic UI inspection**, **local OCR for custom-canvas apps** (Blender, CAD, editors, games), **smart waits**, and **token-efficient batching**.
 
 ---
 
@@ -14,11 +14,13 @@ Cross-distro Wayland desktop automation MCP server built in **Rust**—designed 
 
 ---
 
-## Ubuntu Quickstart
+## Ubuntu / Kubuntu Quickstart
 
 ### 1. Install Runtime Dependencies
 ```bash
 sudo apt update
+# Ubuntu GNOME: use xdg-desktop-portal-gnome
+# Kubuntu / KDE Plasma 6: use xdg-desktop-portal-kde
 sudo apt install -y \
   xdg-desktop-portal-gnome \
   pipewire \
@@ -66,7 +68,9 @@ Runtime files live in `~/.config/superpower-mcp/`:
   }
   ```
 
-> **GNOME Window Focus Note:** Listing windows works out of the box via AT-SPI2. For full programmatic window focus/move/resize (`activate_window`, `set_window_frame`, `target_window`) on stock Ubuntu GNOME Wayland, installing the GNOME **Window Calls** extension (`org.gnome.Shell.Extensions.Windows`) is recommended because Wayland blocks top-level `GrabFocus` for regular clients.
+> **Window Focus & Resize Notes:**
+> - **KDE Plasma 6 (Kubuntu 26.x):** Window listing, activation, resizing, and closing work natively out of the box via `org.kde.kwin.Scripting` (`callDBus` bridge). Set `QT_ACCESSIBILITY=1` (or enable Accessibility in System Settings) if Qt apps don't expose AT-SPI2 trees.
+> - **Ubuntu GNOME Wayland:** Listing windows works out of the box via AT-SPI2; for full programmatic window focus/move/resize (`activate_window`, `set_window_frame`, `target_window`) on stock GNOME, installing the GNOME **Window Calls** extension (`org.gnome.Shell.Extensions.Windows`) is recommended.
 
 ---
 

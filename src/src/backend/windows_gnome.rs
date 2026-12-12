@@ -8,8 +8,9 @@ use serde::Deserialize;
 use tokio::sync::Mutex;
 use zbus::{Connection, OwnedObjectPath, Proxy};
 
-use crate::backend::traits::{
-    BackendError, BoxFuture, InputDriver, Rect, WindowInfo, WindowManager,
+use crate::backend::{
+    traits::{BackendError, BoxFuture, InputDriver, Rect, WindowInfo, WindowManager},
+    windows_kde::KWinWindowManager,
 };
 
 const GNOME_WINDOWS_DEST: &str = "org.gnome.Shell";
@@ -31,6 +32,7 @@ const ATSPI_COORD_SCREEN: u32 = 0;
 
 #[derive(Debug, Clone)]
 enum WindowRef {
+    KdeKWin(u64),
     GnomeShell(u64),
     Atspi {
         bus_name: String,
@@ -57,13 +59,14 @@ struct GnomeExtWindow {
     height: i32,
 }
 
-/// Manages desktop windows via `org.gnome.Shell.Extensions.Windows` when installed,
-/// or zero-setup AT-SPI2 D-Bus (`org.a11y.Bus`) natively across Ubuntu/Wayland apps.
+/// Manages desktop windows across KDE Plasma 6 (`org.kde.KWin`),
+/// GNOME (`org.gnome.Shell.Extensions.Windows`), and zero-setup AT-SPI2 fallback.
 pub struct UbuntuWindowManager {
     session_bus: Mutex<Option<Connection>>,
     atspi_bus: Mutex<Option<Connection>>,
     window_refs: Mutex<HashMap<u64, WindowRef>>,
     input: Mutex<Option<Arc<dyn InputDriver>>>,
+    kwin: KWinWindowManager,
 }
 
 impl UbuntuWindowManager {
@@ -73,6 +76,7 @@ impl UbuntuWindowManager {
             atspi_bus: Mutex::new(None),
             window_refs: Mutex::new(HashMap::new()),
             input: Mutex::new(None),
+            kwin: KWinWindowManager::new(),
         }
     }
 
@@ -115,6 +119,19 @@ impl UbuntuWindowManager {
 
         *guard = Some(conn.clone());
         Ok(conn)
+    }
+
+    async fn list_via_kde_kwin(&self) -> Option<Vec<WindowInfo>> {
+        let conn = self.get_session_bus().await.ok()?;
+        if !KWinWindowManager::is_available(&conn).await {
+            return None;
+        }
+        let windows = self.kwin.list_windows(&conn).await.ok()?;
+        let mut refs = self.window_refs.lock().await;
+        for w in &windows {
+            refs.insert(w.id, WindowRef::KdeKWin(w.id));
+        }
+        Some(windows)
     }
 
     async fn list_via_gnome_extension(&self) -> Option<Vec<WindowInfo>> {
@@ -235,6 +252,9 @@ impl UbuntuWindowManager {
 impl WindowManager for UbuntuWindowManager {
     fn list_windows(&self) -> BoxFuture<'_, Vec<WindowInfo>> {
         Box::pin(async move {
+            if let Some(kde_windows) = self.list_via_kde_kwin().await {
+                return Ok(kde_windows);
+            }
             if let Some(ext_windows) = self.list_via_gnome_extension().await {
                 return Ok(ext_windows);
             }
@@ -245,6 +265,10 @@ impl WindowManager for UbuntuWindowManager {
     fn activate_window(&self, window_id: u64) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             match self.resolve_window_ref(window_id).await? {
+                WindowRef::KdeKWin(id) => {
+                    let conn = self.get_session_bus().await?;
+                    self.kwin.activate_window(&conn, id).await
+                }
                 WindowRef::GnomeShell(id) => {
                     let conn = self.get_session_bus().await?;
                     let proxy = Proxy::new(
@@ -292,6 +316,10 @@ impl WindowManager for UbuntuWindowManager {
     fn set_window_frame(&self, window_id: u64, frame: Rect) -> BoxFuture<'_, Rect> {
         Box::pin(async move {
             match self.resolve_window_ref(window_id).await? {
+                WindowRef::KdeKWin(id) => {
+                    let conn = self.get_session_bus().await?;
+                    self.kwin.set_window_frame(&conn, id, frame).await
+                }
                 WindowRef::GnomeShell(id) => {
                     let conn = self.get_session_bus().await?;
                     let proxy = Proxy::new(
@@ -361,6 +389,10 @@ impl WindowManager for UbuntuWindowManager {
     fn close_window(&self, window_id: u64) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             match self.resolve_window_ref(window_id).await? {
+                WindowRef::KdeKWin(id) => {
+                    let conn = self.get_session_bus().await?;
+                    self.kwin.close_window(&conn, id).await
+                }
                 WindowRef::GnomeShell(id) => {
                     let conn = self.get_session_bus().await?;
                     let proxy = Proxy::new(

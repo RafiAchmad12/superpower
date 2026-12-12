@@ -216,10 +216,20 @@ async fn execute_step(
         }
         BatchTool::AssertTextVisible => {
             let args: FindTextParams = parse_args(step)?;
+            if let Ok(semantic) = server
+                .exec_find_semantic_text(&args.query, args.window)
+                .await
+                && !semantic.is_empty()
+            {
+                return Ok(StepOutcome::Message(format!(
+                    "verified semantic {} {:?}",
+                    semantic[0].id, semantic[0].name
+                )));
+            }
             let matches = server.exec_find_text(args).await?;
             if matches.is_empty() {
                 return Err(ErrorData::internal_error(
-                    "assertion failed: text not visible on screen",
+                    "assertion failed: text not visible via AT-SPI2 or OCR",
                     None,
                 ));
             }

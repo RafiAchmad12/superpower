@@ -1,7 +1,9 @@
+#[cfg(test)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     fs::{self, OpenOptions},
     io::Write,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -121,16 +123,16 @@ impl AppPaths {
             .with_context(|| format!("creating {}", self.config_dir.display()))?;
 
         let tmp_path = self.config_dir.join(".state.json.tmp");
+        let _ = fs::remove_file(&tmp_path);
         let payload = serde_json::to_vec_pretty(state)?;
 
         {
             let mut file = OpenOptions::new()
-                .create(true)
-                .truncate(true)
+                .create_new(true)
                 .write(true)
+                .mode(0o600)
                 .open(&tmp_path)
                 .with_context(|| format!("opening {}", tmp_path.display()))?;
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
             file.write_all(&payload)?;
             file.sync_all()?;
         }

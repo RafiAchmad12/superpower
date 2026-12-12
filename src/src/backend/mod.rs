@@ -7,3 +7,4 @@ pub mod portal_session;
 pub mod traits;
 pub mod ubuntu;
 pub mod windows_gnome;
+pub mod windows_kde;

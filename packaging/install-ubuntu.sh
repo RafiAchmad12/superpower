@@ -6,11 +6,15 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTALL_DIR="${HOME}/.local/bin"
 BIN_TARGET="${INSTALL_DIR}/superpower-mcp"
 
-echo "==> Installing Ubuntu Wayland runtime dependencies (optional components skipped if non-apt)..."
+echo "==> Installing Ubuntu/Kubuntu Wayland runtime dependencies..."
 if command -v apt-get >/dev/null 2>&1; then
+  PORTAL_PKG="xdg-desktop-portal-gnome"
+  if echo "${XDG_CURRENT_DESKTOP:-}" | grep -qi "kde"; then
+    PORTAL_PKG="xdg-desktop-portal-kde"
+  fi
   sudo apt-get update
   sudo apt-get install -y \
-    xdg-desktop-portal-gnome \
+    "${PORTAL_PKG}" \
     pipewire \
     gstreamer1.0-pipewire \
     gstreamer1.0-plugins-base \

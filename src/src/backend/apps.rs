@@ -83,7 +83,7 @@ pub fn find_application<'a>(apps: &'a [DesktopApp], query: &str) -> Option<&'a D
         })
 }
 
-/// Launches a `.desktop` entry detached on the desktop session.
+/// Launches a `.desktop` entry detached on the desktop session without invoking a shell.
 pub async fn launch_application(app: &DesktopApp) -> Result<(), BackendError> {
     if command_succeeds("gio", &["launch".into(), app.path.display().to_string()]).await {
         return Ok(());
@@ -92,17 +92,16 @@ pub async fn launch_application(app: &DesktopApp) -> Result<(), BackendError> {
         return Ok(());
     }
 
-    let cleaned = strip_desktop_field_codes(&app.exec);
-    if cleaned.is_empty() {
+    let argv = parse_desktop_exec_args(&app.exec);
+    let Some(program) = argv.first() else {
         return Err(BackendError::Unavailable(format!(
             "cannot launch '{}' ({})",
             app.name, app.id
         )));
-    }
+    };
 
-    Command::new("sh")
-        .arg("-c")
-        .arg(&cleaned)
+    Command::new(program)
+        .args(&argv[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -142,9 +141,11 @@ async fn command_succeeds(bin: &str, args: &[String]) -> bool {
         return false;
     };
 
-    match child.wait().await {
-        Ok(status) => status.success(),
-        Err(_) => false,
+    match tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await {
+        Ok(Ok(status)) => status.success(),
+        // If xdg-open stays attached to the opened viewer, spawning it already succeeded.
+        Err(_) => true,
+        Ok(Err(_)) => false,
     }
 }
 
@@ -218,29 +219,76 @@ pub fn parse_desktop_entry(id: &str, path: &Path, raw: &str) -> Option<DesktopAp
     })
 }
 
-pub fn strip_desktop_field_codes(exec: &str) -> String {
-    let mut out = String::with_capacity(exec.len());
+/// Tokenizes a `.desktop` `Exec=` line directly into `argv` without invoking `/bin/sh`.
+pub fn parse_desktop_exec_args(exec: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut quote_char = '"';
     let mut chars = exec.chars().peekable();
+
     while let Some(c) = chars.next() {
-        if c == '%'
-            && let Some(&next) = chars.peek()
-        {
-            if next == '%' {
+        if in_quotes {
+            if c == '\\'
+                && let Some(&next) = chars.peek()
+                && matches!(next, '"' | '\\' | '$' | '`')
+            {
                 chars.next();
-                out.push('%');
+                current.push(next);
                 continue;
             }
-            if matches!(
-                next,
-                'f' | 'F' | 'u' | 'U' | 'd' | 'D' | 'n' | 'N' | 'i' | 'c' | 'k' | 'v' | 'm'
-            ) {
-                chars.next();
-                continue;
+            if c == quote_char {
+                in_quotes = false;
+            } else {
+                current.push(c);
             }
+            continue;
         }
-        out.push(c);
+
+        match c {
+            '"' | '\'' => {
+                in_quotes = true;
+                quote_char = c;
+            }
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            }
+            c if c.is_whitespace() => {
+                if !current.is_empty() {
+                    args.push(std::mem::take(&mut current));
+                }
+            }
+            '%' => {
+                if let Some(&next) = chars.peek() {
+                    if next == '%' {
+                        chars.next();
+                        current.push('%');
+                        continue;
+                    }
+                    if matches!(
+                        next,
+                        'f' | 'F' | 'u' | 'U' | 'd' | 'D' | 'n' | 'N' | 'i' | 'c' | 'k' | 'v' | 'm'
+                    ) {
+                        chars.next();
+                        continue;
+                    }
+                }
+                current.push('%');
+            }
+            _ => current.push(c),
+        }
     }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    if !current.is_empty() {
+        args.push(current);
+    }
+    args
+}
+
+#[allow(dead_code)]
+pub fn strip_desktop_field_codes(exec: &str) -> String {
+    parse_desktop_exec_args(exec).join(" ")
 }
 
 pub fn expand_tilde(target: &str) -> Result<String, BackendError> {
@@ -282,6 +330,10 @@ Exec=/usr/bin/google-chrome-stable --new-window
         assert_eq!(
             strip_desktop_field_codes(&app.exec),
             "/usr/bin/google-chrome-stable"
+        );
+        assert_eq!(
+            parse_desktop_exec_args(r#""/opt/My App/bin" --flag="a b" %U"#),
+            vec!["/opt/My App/bin", "--flag=a b"]
         );
 
         let hidden = "\

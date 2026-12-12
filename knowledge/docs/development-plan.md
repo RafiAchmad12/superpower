@@ -27,7 +27,8 @@ src/
     │   ├── keymap.rs         # Pure-Rust kbvm XKB inverter (Shift/AltGr) + QWERTY fallback
     │   ├── clipboard.rs      # Portal Clipboard transfer server + wl-clipboard/xclip fallback
     │   ├── apps.rs           # XDG .desktop scanner + gio/gtk-launch/xdg-open launcher
-    │   ├── windows_gnome.rs  # GNOME Window Calls extension + AT-SPI2 zero-setup fallback
+    │   ├── windows_gnome.rs  # KWin Plasma 6 -> GNOME Window Calls -> AT-SPI2 fallback
+    │   ├── windows_kde.rs    # KDE Plasma 6 KWin scripting + callDBus callback bridge
     │   └── ubuntu.rs         # UbuntuBackend coordinator, session Closed watcher, HiDPI mapping
     ├── perception/
     │   ├── atspi_tree.rs     # Async AT-SPI2 (zbus) pre-pruned tree walk + @eN ref cache
@@ -153,4 +154,5 @@ src/
 - **Milestone 4 (`ddc30d6`):** Local OCR (`find_text` with dark-UI inversion & upscaling), `wait_for` smart waits (`ui_idle`/window/element/text), resilient `actions` batch engine — **Done**.
 - **Milestone 5 (`f48be89`):** Safety guardrails (`policy.json`, password/polkit blocking, `DevicePaused` human override), 1-click `superpower-mcp setup` for Antigravity/Claude/Codex — **Done**.
 - **Milestone 6 (`5636841`):** E2E `stdio` integration tests, `README.md`, `install-ubuntu.sh`, `build-deb.sh`, and GitHub Actions CI — **Done**.
-- **Post-Audit Hardening (`6457477`):** `CoordMapper` HiDPI screenshot→logical coordinate scaling, EIS `DeviceResumed` startup gate + instant mid-loop pause abort + `AltGr`/Unicode fallback, dynamic `pnmenc` PipeWire framing + `AbortHandle` cleanup, `Session::receive_closed()` reconnect watcher, AT-SPI2 pre-pruning + timeouts, verified `ensure_focused`, and `read_only` enforcement on app launchers — **Done** (26 unit + 2 E2E tests passing).
+- **Post-Audit Hardening (`6457477`):** `CoordMapper` HiDPI screenshot→logical coordinate scaling, EIS `DeviceResumed` startup gate + instant mid-loop pause abort + `AltGr`/Unicode fallback, dynamic `pnmenc` PipeWire framing + `AbortHandle` cleanup, `Session::receive_closed()` reconnect watcher, AT-SPI2 pre-pruning + timeouts, verified `ensure_focused`, and `read_only` enforcement on app launchers — **Done**.
+- **KDE Plasma 6 & Security Audit:** Added `KWinWindowManager` (`org.kde.kwin.Scripting` + `callDBus` bridge) for Kubuntu 26.x, eliminated `sh -c` in `.desktop`/CLI execution, atomic `0600` temp file creation (`create_new`), PPM OOM caps, `Clipboard` listener lifecycle cleanup, `spawn_blocking` OCR/encoding offload, HiDPI SoM/window-OCR coordinate scaling, and `AssertTextVisible` AT-SPI2→OCR fallback — **Done** (27 unit + 2 E2E tests passing).

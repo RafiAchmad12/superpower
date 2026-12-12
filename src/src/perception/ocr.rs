@@ -39,13 +39,19 @@ pub async fn find_text_in_image(
         ));
     }
 
-    let prepared = preprocess_for_ui_ocr(img);
-    let scale = if img.width() < 1200 || img.height() < 800 {
-        2
-    } else {
-        1
-    };
-    let png_bytes = encode_png_bytes(&prepared)?;
+    let img_owned = img.clone();
+    let (png_bytes, scale) = tokio::task::spawn_blocking(move || {
+        let prepared = preprocess_for_ui_ocr(&img_owned);
+        let scale = if img_owned.width() < 1200 || img_owned.height() < 800 {
+            2
+        } else {
+            1
+        };
+        let bytes = encode_png_bytes(&prepared)?;
+        Ok::<(Vec<u8>, i32), BackendError>((bytes, scale))
+    })
+    .await
+    .map_err(|e| BackendError::Internal(format!("OCR preprocess task panicked: {e}")))??;
 
     let tsv = run_tesseract_tsv(png_bytes).await?;
     let words = parse_tesseract_tsv(&tsv, offset_x, offset_y, scale);
@@ -94,6 +100,7 @@ pub fn preprocess_for_ui_ocr(img: &DynamicImage) -> DynamicImage {
 async fn run_tesseract_tsv(png_bytes: Vec<u8>) -> Result<String, BackendError> {
     let mut child = Command::new("tesseract")
         .args(["stdin", "stdout", "-l", "eng", "--psm", "11", "tsv"])
+        .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -112,9 +119,9 @@ async fn run_tesseract_tsv(png_bytes: Vec<u8>) -> Result<String, BackendError> {
         drop(stdin);
     }
 
-    let output = child
-        .wait_with_output()
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait_with_output())
         .await
+        .map_err(|_| BackendError::Internal("tesseract OCR timed out after 10s".into()))?
         .map_err(|e| BackendError::Internal(format!("waiting on tesseract: {e}")))?;
     if !output.status.success() {
         let err_msg = String::from_utf8_lossy(&output.stderr);

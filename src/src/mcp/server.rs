@@ -115,7 +115,15 @@ impl SuperpowerServer {
                 .inspect_tree(None, None, true)
                 .await
                 .unwrap_or_default();
-            let elements_for_overlay = elements.clone();
+            let mut elements_for_overlay = elements.clone();
+            for el in &mut elements_for_overlay {
+                let mut scaled = self.backend.logical_rect_to_screenshot(el.bounds).await;
+                if let Some(r) = params.region {
+                    scaled.x -= r.x;
+                    scaled.y -= r.y;
+                }
+                el.bounds = scaled;
+            }
             let frame = capture
                 .capture_with_overlay(params.region, fmt, move |img| {
                     render_som_overlay(img, &elements_for_overlay)
@@ -384,21 +392,36 @@ impl SuperpowerServer {
         &self,
         params: FindTextParams,
     ) -> Result<Vec<OcrMatch>, ErrorData> {
+        let (capture, _) = self.backend.ensure_session().await?;
         let region = match (params.region, params.window) {
             (Some(r), _) => Some(r),
             (None, Some(win_id)) => {
                 let windows = self.backend.windows().list_windows().await?;
-                windows
+                match windows
                     .into_iter()
                     .find(|w| w.id == win_id && w.frame.width > 0 && w.frame.height > 0)
-                    .map(|w| w.frame)
+                {
+                    Some(w) => Some(self.backend.logical_rect_to_screenshot(w.frame).await),
+                    None => None,
+                }
             }
             (None, None) => None,
         };
-        let (capture, _) = self.backend.ensure_session().await?;
         let (img, ox, oy, _) = capture.capture_raw(region).await?;
         let matches = find_text_in_image(&img, &params.query, ox, oy).await?;
         Ok(matches)
+    }
+
+    pub(crate) async fn exec_find_semantic_text(
+        &self,
+        query: &str,
+        window: Option<u64>,
+    ) -> Result<Vec<crate::perception::atspi_tree::UiElement>, ErrorData> {
+        Ok(self
+            .backend
+            .inspector()
+            .find_elements(query, None, window)
+            .await?)
     }
 
     pub(crate) async fn exec_wait_for(&self, params: WaitForParams) -> Result<String, ErrorData> {

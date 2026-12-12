@@ -5,8 +5,6 @@ mod perception;
 mod safety;
 mod setup;
 
-use std::process::Command;
-
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use rmcp::{ServiceExt, transport::stdio};
@@ -112,6 +110,7 @@ fn run_doctor(paths: &AppPaths) -> Result<()> {
 
     for bin in [
         "xdg-desktop-portal-gnome",
+        "xdg-desktop-portal-kde",
         "pipewire",
         "gst-launch-1.0",
         "tesseract",
@@ -127,6 +126,16 @@ fn run_doctor(paths: &AppPaths) -> Result<()> {
         );
     }
 
+    if env_or_missing("XDG_CURRENT_DESKTOP")
+        .to_lowercase()
+        .contains("kde")
+        && std::env::var("QT_ACCESSIBILITY").as_deref() != Ok("1")
+    {
+        println!(
+            "  note: on KDE Plasma, set QT_ACCESSIBILITY=1 (or enable Screen Reader/Accessibility) for full Qt AT-SPI2 trees"
+        );
+    }
+
     Ok(())
 }
 
@@ -135,10 +144,11 @@ fn env_or_missing(name: &str) -> String {
 }
 
 fn command_exists(bin: &str) -> bool {
-    Command::new("sh")
-        .arg("-c")
-        .arg(format!("command -v {bin} >/dev/null 2>&1"))
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| {
+        let candidate = dir.join(bin);
+        candidate.is_file()
+    })
 }

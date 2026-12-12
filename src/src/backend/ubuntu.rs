@@ -135,6 +135,22 @@ impl UbuntuBackend {
         mapper.screenshot_to_logical(px_x, px_y, phys)
     }
 
+    /// Converts a logical window rectangle into physical screenshot pixels for cropping/OCR.
+    pub async fn logical_rect_to_screenshot(
+        &self,
+        rect: crate::backend::traits::Rect,
+    ) -> crate::backend::traits::Rect {
+        let guard = self.session.lock().await;
+        let Some(active) = guard.as_ref() else {
+            return rect;
+        };
+        let Some(mapper) = active.logical_mapper else {
+            return rect;
+        };
+        let phys = active.capture.latest_physical_size().await;
+        mapper.logical_rect_to_screenshot(rect, phys)
+    }
+
     pub fn clipboard(&self) -> &Arc<DesktopClipboard> {
         &self.clipboard
     }

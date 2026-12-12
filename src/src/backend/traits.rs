@@ -80,6 +80,24 @@ impl CoordMapper {
         let ly = self.logical_origin_y + px_y * (self.logical_height / f64::from(phys_h));
         (lx, ly)
     }
+
+    /// Maps a logical compositor rectangle (e.g., from AT-SPI2 / KWin) into physical screenshot pixels.
+    pub fn logical_rect_to_screenshot(&self, rect: Rect, phys_dims: Option<(u32, u32)>) -> Rect {
+        let Some((phys_w, phys_h)) = phys_dims else {
+            return rect;
+        };
+        if phys_w == 0 || phys_h == 0 || self.logical_width <= 0.0 || self.logical_height <= 0.0 {
+            return rect;
+        }
+        let sx = f64::from(phys_w) / self.logical_width;
+        let sy = f64::from(phys_h) / self.logical_height;
+        Rect {
+            x: ((f64::from(rect.x) - self.logical_origin_x) * sx).round() as i32,
+            y: ((f64::from(rect.y) - self.logical_origin_y) * sy).round() as i32,
+            width: ((f64::from(rect.width) * sx).round() as u32).max(1),
+            height: ((f64::from(rect.height) * sy).round() as u32).max(1),
+        }
+    }
 }
 
 #[cfg(test)]

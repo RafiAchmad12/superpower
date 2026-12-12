@@ -11,7 +11,7 @@ use ashpd::desktop::{
     remote_desktop::RemoteDesktop,
 };
 use futures_util::StreamExt;
-use tokio::{io::AsyncWriteExt, process::Command, sync::Mutex};
+use tokio::{io::AsyncWriteExt, process::Command, sync::Mutex, task::AbortHandle};
 
 use crate::backend::traits::{BackendError, BoxFuture, Clipboard};
 
@@ -29,12 +29,24 @@ struct PortalClipboardContext {
 /// RemoteDesktop session), falling back cleanly to `wl-copy`/`wl-paste` or `xclip`/`xsel`.
 pub struct DesktopClipboard {
     portal: Mutex<Option<PortalClipboardContext>>,
+    listener_task: Mutex<Option<AbortHandle>>,
+}
+
+impl Drop for DesktopClipboard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.listener_task.try_lock()
+            && let Some(handle) = guard.take()
+        {
+            handle.abort();
+        }
+    }
 }
 
 impl DesktopClipboard {
     pub fn new() -> Self {
         Self {
             portal: Mutex::new(None),
+            listener_task: Mutex::new(None),
         }
     }
 
@@ -45,6 +57,10 @@ impl DesktopClipboard {
         proxy: PortalClipboardProxy,
         session: Arc<Session<RemoteDesktop>>,
     ) {
+        if let Some(prev) = self.listener_task.lock().await.take() {
+            prev.abort();
+        }
+
         let proxy = Arc::new(proxy);
         let shared_text = Arc::new(Mutex::new(String::new()));
 
@@ -52,7 +68,7 @@ impl DesktopClipboard {
         let listener_session = Arc::clone(&session);
         let listener_text = Arc::clone(&shared_text);
 
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let Ok(stream) = listener_proxy
                 .receive_selection_transfer::<RemoteDesktop>()
                 .await
@@ -81,6 +97,7 @@ impl DesktopClipboard {
             }
         });
 
+        *self.listener_task.lock().await = Some(handle.abort_handle());
         *self.portal.lock().await = Some(PortalClipboardContext {
             proxy,
             session,

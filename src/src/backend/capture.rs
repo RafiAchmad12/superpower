@@ -97,25 +97,32 @@ impl PortalScreenCapture {
         transform: F,
     ) -> Result<CapturedFrame, BackendError>
     where
-        F: FnOnce(&DynamicImage) -> DynamicImage,
+        F: FnOnce(&DynamicImage) -> DynamicImage + Send + 'static,
     {
         let frame = self.acquire_frame().await?;
-        let base = match region {
-            Some(r) => crop_image(&frame.image, r)?,
-            None => frame.image,
-        };
-        let transformed = transform(&base);
         let changed = self.mark_changed(frame.hash);
-        let width = transformed.width();
-        let height = transformed.height();
-        let (bytes, mime_type) = encode_image(&transformed, format)?;
+        let source = frame.source.to_string();
+        let (width, height, bytes, mime_type) = tokio::task::spawn_blocking(move || {
+            let base = match region {
+                Some(r) => crop_image(&frame.image, r)?,
+                None => frame.image,
+            };
+            let transformed = transform(&base);
+            let width = transformed.width();
+            let height = transformed.height();
+            let (bytes, mime_type) = encode_image(&transformed, format)?;
+            Ok::<(u32, u32, Vec<u8>, &'static str), BackendError>((width, height, bytes, mime_type))
+        })
+        .await
+        .map_err(|e| BackendError::Internal(format!("image encode task panicked: {e}")))??;
+
         Ok(CapturedFrame {
             width,
             height,
             mime_type: mime_type.to_string(),
             bytes,
             changed,
-            source: frame.source.to_string(),
+            source,
         })
     }
 
@@ -263,14 +270,25 @@ impl ScreenCapture for PortalScreenCapture {
 }
 
 fn gst_pipewire_available() -> bool {
-    std::process::Command::new("sh")
-        .args([
-            "-c",
-            "command -v gst-launch-1.0 >/dev/null 2>&1 && gst-inspect-1.0 pipewiresrc >/dev/null 2>&1 && gst-inspect-1.0 pnmenc >/dev/null 2>&1",
-        ])
+    let has_launch = std::process::Command::new("gst-launch-1.0")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .is_ok_and(|s| s.success());
+    let has_pw = std::process::Command::new("gst-inspect-1.0")
+        .arg("pipewiresrc")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    let has_pnm = std::process::Command::new("gst-inspect-1.0")
+        .arg("pnmenc")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    has_launch && has_pw && has_pnm
 }
 
 async fn run_gst_pipewire_reader(
@@ -370,7 +388,7 @@ pub async fn read_ppm_frame<R: tokio::io::AsyncBufRead + Unpin>(
     let maxval: u32 = tokens[3]
         .parse()
         .map_err(|e| BackendError::Internal(format!("invalid PPM maxval: {e}")))?;
-    if maxval != 255 || width == 0 || height == 0 {
+    if maxval != 255 || width == 0 || height == 0 || width > 16_384 || height > 16_384 {
         return Err(BackendError::Internal(format!(
             "unsupported PPM parameters {width}x{height} max={maxval}"
         )));
@@ -379,7 +397,8 @@ pub async fn read_ppm_frame<R: tokio::io::AsyncBufRead + Unpin>(
     let payload_len = (width as usize)
         .checked_mul(height as usize)
         .and_then(|px| px.checked_mul(3))
-        .ok_or_else(|| BackendError::Internal("PPM frame dimensions overflow".into()))?;
+        .filter(|&bytes| bytes <= 256 * 1024 * 1024)
+        .ok_or_else(|| BackendError::Internal("PPM frame dimensions exceed safety cap".into()))?;
     let mut rgb = vec![0u8; payload_len];
     reader
         .read_exact(&mut rgb)
