@@ -99,4 +99,4 @@ Runtime files live in `~/.config/superpower-mcp/`:
   cargo clippy --all-targets -- -D warnings
   cargo test
   ```
-- **Architecture & Research Docs:** See [knowledge/docs/](knowledge/docs/development-plan.md).
+- **Architecture, Flows & Use Cases:** See [User Flow & Use Cases](knowledge/docs/user-flow-and-use-cases.md) and [Development Plan](knowledge/docs/development-plan.md).
