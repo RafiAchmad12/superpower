@@ -52,6 +52,24 @@ install -Dm755 src/target/release/superpower-mcp ~/.local/bin/superpower-mcp
 
 ---
 
+## Configuration & Safety Policy
+
+Runtime files live in `~/.config/superpower-mcp/`:
+- `state.json` (`0600`) — stores the rotating XDG `restore_token`.
+- `policy.json` — customizable safety policy:
+  ```json
+  {
+    "read_only": false,
+    "block_password_fields": true,
+    "pause_on_human_override": true,
+    "blocked_apps": ["1password", "bitwarden", "keepassxc"]
+  }
+  ```
+
+> **GNOME Window Focus Note:** Listing windows works out of the box via AT-SPI2. For full programmatic window focus/move/resize (`activate_window`, `set_window_frame`, `target_window`) on stock Ubuntu GNOME Wayland, installing the GNOME **Window Calls** extension (`org.gnome.Shell.Extensions.Windows`) is recommended because Wayland blocks top-level `GrabFocus` for regular clients.
+
+---
+
 ## MCP Tool Reference (29 Tools)
 
 | Category | Tools |

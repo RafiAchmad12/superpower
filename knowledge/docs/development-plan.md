@@ -9,29 +9,33 @@
 ```text
 src/
 ├── Cargo.toml
-└── crates/ (or src/ modules in single workspace crate)
-    ├── main.rs                 # CLI entrypoint: `serve` (MCP stdio), `setup`, `doctor`
-    ├── config.rs               # ~/.config/superpower-mcp/ (restore_token, policy, cache)
+├── tests/
+│   └── mcp_stdio.rs          # E2E stdio JSON-RPC integration tests (29 tools + policy)
+└── src/
+    ├── main.rs               # CLI entrypoint: `serve` (MCP stdio), `setup`, `doctor`
+    ├── setup.rs              # 1-click portal consent + Antigravity/Claude/Codex registration
+    ├── config.rs             # ~/.config/superpower-mcp/ (state.json 0600, policy.json)
     ├── mcp/
-    │   ├── server.rs           # rmcp stdio server, tool registration, instructions.md
-    │   ├── schema.rs           # Strongly-typed tool inputs/outputs (schemars/serde)
-    │   └── batch.rs            # `actions` engine with assertions, retries & smart waits
+    │   ├── server.rs         # rmcp stdio server (29 tools), shared exec_* helpers
+    │   ├── schema.rs         # Strongly-typed tool inputs (schemars/serde)
+    │   └── batch.rs          # `actions` engine with assertions, retries & smart waits
     ├── backend/
-    │   ├── traits.rs           # ScreenCapture, InputDriver, WindowManager, Clipboard
-    │   ├── portal_session.rs   # ashpd RemoteDesktop + ScreenCast + persist_mode/restore_token
-    │   ├── pipewire_stream.rs  # Persistent PipeWire ring-buffer + perceptual frame diff
-    │   ├── ei_input.rs         # reis (libei) pointer, wheel, keymap & keyboard injection
-    │   ├── clipboard.rs        # wl-copy / wl-paste / wayland data-control
-    │   ├── apps.rs             # XDG .desktop scanner + gio/xdg-open launcher
-    │   └── windows_gnome.rs    # GNOME Shell D-Bus / window list, focus, frame, close
+    │   ├── traits.rs         # ScreenCapture, InputDriver, WindowManager, Clipboard, CoordMapper
+    │   ├── portal_session.rs # ashpd RemoteDesktop + ScreenCast + Clipboard + restore_token
+    │   ├── capture.rs        # Persistent PipeWire GStreamer (pnmenc) stream + Portal fallback
+    │   ├── ei_input.rs       # reis (libei) pointer/keyboard/scroll + DeviceResumed/Paused gate
+    │   ├── keymap.rs         # Pure-Rust kbvm XKB inverter (Shift/AltGr) + QWERTY fallback
+    │   ├── clipboard.rs      # Portal Clipboard transfer server + wl-clipboard/xclip fallback
+    │   ├── apps.rs           # XDG .desktop scanner + gio/gtk-launch/xdg-open launcher
+    │   ├── windows_gnome.rs  # GNOME Window Calls extension + AT-SPI2 zero-setup fallback
+    │   └── ubuntu.rs         # UbuntuBackend coordinator, session Closed watcher, HiDPI mapping
     ├── perception/
-    │   ├── atspi_tree.rs       # Async AT-SPI2 (zbus/atspi) tree walk + @eN ref cache
-    │   ├── som_overlay.rs      # Set-of-Mark numbered bounding box renderer
-    │   ├── ocr.rs              # Local OCR fallback (`find_text`) for Blender/canvas
-    │   └── image_codec.rs      # Fast crop/resize + WebP/JPEG/PNG encoding
+    │   ├── atspi_tree.rs     # Async AT-SPI2 (zbus) pre-pruned tree walk + @eN ref cache
+    │   ├── som_overlay.rs    # Pure-Rust Set-of-Mark numbered bounding box renderer
+    │   ├── ocr.rs            # Local Tesseract OCR fallback (`find_text`) + dark-UI inversion
+    │   └── image_codec.rs    # Fast crop + JPEG/PNG/WebP encoding + strided FNV-1a diff
     └── safety/
-        ├── guardrails.rs       # Password-field block, sensitive prompt detection
-        └── human_override.rs   # Pause/yield when physical user input is detected
+        └── guardrails.rs     # read_only, password/polkit blocking, DevicePaused override
 ```
 
 ---
@@ -141,11 +145,12 @@ src/
 
 ---
 
-## 3. Milestone Implementation Status (v1.0 Complete)
+## 3. Milestone Implementation Status (v1.0 Complete & Hardened)
 - **Milestone 0 (`fc032c4`):** Rust `rmcp` stdio server, `serve`/`setup`/`doctor` CLI, private `0600` state store, backend traits — **Done**.
 - **Milestone 1 (`eb19ad7`):** `ashpd` combined `RemoteDesktop` + `ScreenCast` `PersistMode::ExplicitlyRevoked` (`restore_token` rotation), PipeWire/Portal capture, pure-Rust `reis` (`libei`) + `kbvm` input — **Done**.
 - **Milestone 2 (`992258b`):** XDG `.desktop` app launcher, GNOME Shell / AT-SPI2 zero-setup window manager, bidirectional Portal/Wayland clipboard — **Done**.
 - **Milestone 3 (`64c22b4`):** AT-SPI2 semantic UI inspector (`@eN` refs, `click_element`, `type_into`), `target_window` focus guards, pure-Rust Set-of-Mark overlays — **Done**.
 - **Milestone 4 (`ddc30d6`):** Local OCR (`find_text` with dark-UI inversion & upscaling), `wait_for` smart waits (`ui_idle`/window/element/text), resilient `actions` batch engine — **Done**.
 - **Milestone 5 (`f48be89`):** Safety guardrails (`policy.json`, password/polkit blocking, `DevicePaused` human override), 1-click `superpower-mcp setup` for Antigravity/Claude/Codex — **Done**.
-- **Milestone 6:** E2E `stdio` integration tests, `README.md`, `install-ubuntu.sh`, `build-deb.sh`, and GitHub Actions CI — **Done**.
+- **Milestone 6 (`5636841`):** E2E `stdio` integration tests, `README.md`, `install-ubuntu.sh`, `build-deb.sh`, and GitHub Actions CI — **Done**.
+- **Post-Audit Hardening (`6457477`):** `CoordMapper` HiDPI screenshot→logical coordinate scaling, EIS `DeviceResumed` startup gate + instant mid-loop pause abort + `AltGr`/Unicode fallback, dynamic `pnmenc` PipeWire framing + `AbortHandle` cleanup, `Session::receive_closed()` reconnect watcher, AT-SPI2 pre-pruning + timeouts, verified `ensure_focused`, and `read_only` enforcement on app launchers — **Done** (26 unit + 2 E2E tests passing).
