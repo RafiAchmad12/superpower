@@ -283,6 +283,11 @@ impl EiInputDriver {
         *self.cursor_pos.lock().await
     }
 
+    /// Returns true if `text` contains any character not directly mapped by the active XKB keymap.
+    pub async fn has_unmapped_chars(&self, text: &str) -> bool {
+        self.state.lock().await.keymap.has_unmapped_chars(text)
+    }
+
     fn next_seq(&self) -> u32 {
         self.sequence.fetch_add(1, Ordering::Relaxed) as u32
     }

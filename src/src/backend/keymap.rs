@@ -90,6 +90,12 @@ impl KeyMapLookup {
         self.by_keysym.get(&keysym.0).copied()
     }
 
+    /// Returns true if any character in `text` cannot be typed directly by the active XKB keymap
+    /// (for example emoji, CJK, or non-Latin scripts better entered via clipboard paste).
+    pub fn has_unmapped_chars(&self, text: &str) -> bool {
+        text.chars().any(|ch| self.resolve_char(ch).is_none())
+    }
+
     /// Resolves a key name (e.g., `"Return"`, `"BackSpace"`, `"a"`, `"F3"`, `"super"`).
     pub fn resolve_key_name(&self, name: &str) -> Option<ResolvedKey> {
         let trimmed = name.trim();
@@ -328,6 +334,10 @@ mod tests {
         let (mods4, solo_plus) = map.parse_chord("+").unwrap();
         assert!(mods4.is_empty());
         assert_eq!(solo_plus.evdev_code, plus_key.evdev_code);
+
+        assert!(!map.has_unmapped_chars("hello world 123\n"));
+        assert!(map.has_unmapped_chars("BMW E46 🚗"));
+        assert!(map.has_unmapped_chars("こんにちは"));
 
         assert!(map.parse_chord("bogus+x").is_err());
     }

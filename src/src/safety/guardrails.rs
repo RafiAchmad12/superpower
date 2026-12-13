@@ -58,6 +58,59 @@ pub fn check_window_allowed(policy: &SafetyPolicy, win: &WindowInfo) -> Result<(
     Ok(())
 }
 
+/// Blocks dangerous system key chords configured in `SafetyPolicy::blocked_key_chords`
+/// (e.g. `ctrl+alt+delete`, `ctrl+alt+f1`..`f7`) so local models cannot disrupt the desktop session.
+pub fn check_key_chord_allowed(policy: &SafetyPolicy, keys: &str) -> Result<(), BackendError> {
+    let normalized = normalize_chord_for_guard(keys);
+    if normalized.is_empty() {
+        return Ok(());
+    }
+    for blocked in &policy.blocked_key_chords {
+        if normalize_chord_for_guard(blocked) == normalized {
+            return Err(BackendError::PermissionDenied(format!(
+                "blocked dangerous key chord '{keys}' (configured in blocked_key_chords in policy.json)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Blocks clipboard read when `SafetyPolicy::block_clipboard_read` is enabled.
+pub fn check_clipboard_read_allowed(
+    policy: &SafetyPolicy,
+    policy_path: Option<&Path>,
+) -> Result<(), BackendError> {
+    if policy.block_clipboard_read {
+        let location = policy_path
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "policy.json".to_string());
+        return Err(BackendError::PermissionDenied(format!(
+            "clipboard read is blocked by block_clipboard_read in {location}"
+        )));
+    }
+    Ok(())
+}
+
+fn normalize_chord_for_guard(chord: &str) -> String {
+    let mut parts: Vec<String> = chord
+        .split('+')
+        .map(|p| match p.trim().to_ascii_lowercase().as_str() {
+            "control" => "ctrl".to_string(),
+            "del" => "delete".to_string(),
+            "meta" | "win" | "cmd" | "command" => "super".to_string(),
+            other => other.to_string(),
+        })
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.len() > 1 {
+        let last = parts.pop().unwrap();
+        parts.sort();
+        parts.dedup();
+        parts.push(last);
+    }
+    parts.join("+")
+}
+
 /// Refuses automated typing into AT-SPI `password text` elements when enabled.
 pub fn check_element_typing_allowed(
     policy: &SafetyPolicy,
@@ -138,5 +191,18 @@ mod tests {
             object_path: String::new(),
         };
         assert!(check_element_typing_allowed(&policy, &pwd).is_err());
+    }
+
+    #[test]
+    fn blocks_dangerous_chords_and_optional_clipboard_reads() {
+        let mut policy = SafetyPolicy::default();
+        assert!(check_key_chord_allowed(&policy, "ctrl+alt+delete").is_err());
+        assert!(check_key_chord_allowed(&policy, "ALT+CONTROL+DEL").is_err());
+        assert!(check_key_chord_allowed(&policy, "Ctrl+Alt+F2").is_err());
+        assert!(check_key_chord_allowed(&policy, "ctrl+s").is_ok());
+
+        assert!(check_clipboard_read_allowed(&policy, None).is_ok());
+        policy.block_clipboard_read = true;
+        assert!(check_clipboard_read_allowed(&policy, None).is_err());
     }
 }

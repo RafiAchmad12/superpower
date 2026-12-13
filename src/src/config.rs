@@ -65,10 +65,16 @@ impl Default for InputTimingConfig {
 pub struct SafetyPolicy {
     /// When true, blocks all mouse, keyboard, clipboard write, and window close/move actions.
     pub read_only: bool,
+    /// When true, blocks `get_clipboard` so untrusted/prompt-injected agents cannot read secrets.
+    pub block_clipboard_read: bool,
     /// Block typing into AT-SPI `password text` fields and polkit/authentication prompts.
     pub block_password_fields: bool,
     /// Pause automation automatically when the compositor pauses EIS (`DevicePaused`).
     pub pause_on_human_override: bool,
+    /// Maximum mutating actions allowed per 60 seconds (runaway-loop circuit breaker; 0 = unlimited).
+    pub max_actions_per_minute: u32,
+    /// Case-insensitive key chords blocked to prevent accidental TTY switches or session exits.
+    pub blocked_key_chords: Vec<String>,
     /// Case-insensitive substrings of sensitive apps/window titles to block interaction with.
     pub blocked_apps: Vec<String>,
     /// Case-insensitive substrings identifying system authentication / credential dialogs.
@@ -109,8 +115,22 @@ impl Default for SafetyPolicy {
             .unwrap_or_else(|| "eng".to_string());
         Self {
             read_only: false,
+            block_clipboard_read: false,
             block_password_fields: true,
             pause_on_human_override: true,
+            max_actions_per_minute: 120,
+            blocked_key_chords: vec![
+                "ctrl+alt+delete".to_string(),
+                "ctrl+alt+del".to_string(),
+                "ctrl+alt+backspace".to_string(),
+                "ctrl+alt+f1".to_string(),
+                "ctrl+alt+f2".to_string(),
+                "ctrl+alt+f3".to_string(),
+                "ctrl+alt+f4".to_string(),
+                "ctrl+alt+f5".to_string(),
+                "ctrl+alt+f6".to_string(),
+                "ctrl+alt+f7".to_string(),
+            ],
             blocked_apps: vec![
                 "1password".to_string(),
                 "bitwarden".to_string(),

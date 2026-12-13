@@ -555,6 +555,46 @@ impl SuperpowerServer {
         Ok("Scrolled".to_string())
     }
 
+    /// Enters text cleanly across all Linux apps: automatically uses lossless clipboard paste
+    /// (preserving the user's prior clipboard) when text contains non-keymap Unicode characters
+    /// (emoji, CJK, accented scripts) or long non-human-like blocks, falling back to keystrokes.
+    async fn type_text_smart(
+        &self,
+        input: &crate::backend::ei_input::EiInputDriver,
+        text: &str,
+        human_like: bool,
+        prefetched_windows: Option<&[WindowInfo]>,
+    ) -> Result<(), ErrorData> {
+        let needs_unicode_paste = input.has_unmapped_chars(text).await;
+        let prefer_fast_paste = !human_like && text.chars().count() >= 80;
+        if needs_unicode_paste || prefer_fast_paste {
+            let allow_read_restore = !self.backend.policy().block_clipboard_read;
+            let prior_clipboard = if allow_read_restore {
+                self.backend.clipboard().get_text().await.ok()
+            } else {
+                None
+            };
+            if self.backend.clipboard().set_text(text).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                let paste_chord = if self.backend.is_focused_terminal(prefetched_windows).await {
+                    "ctrl+shift+v"
+                } else {
+                    "ctrl+v"
+                };
+                let paste_res = input.press_keys(paste_chord, 1).await;
+                if let Some(prev) = prior_clipboard {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    let _ = self.backend.clipboard().set_text(&prev).await;
+                }
+                if paste_res.is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        input.type_text_with_mode(text, human_like).await?;
+        Ok(())
+    }
+
     pub(crate) async fn exec_type_text(&self, params: TypeTextParams) -> Result<String, ErrorData> {
         let _activity = ToolActivityGuard::start(&self.status, "type_text");
         self.backend.guard_mutation().await?;
@@ -571,7 +611,8 @@ impl SuperpowerServer {
         let human_like = params
             .human_like
             .unwrap_or(self.backend.policy().default_human_like);
-        input.type_text_with_mode(&params.text, human_like).await?;
+        self.type_text_smart(&input, &params.text, human_like, prefetched.as_deref())
+            .await?;
         if self.verify_changed_if(before, "type_text").await? == Some(true) {
             Ok("Typed text [verified changed]".to_string())
         } else {
@@ -586,6 +627,7 @@ impl SuperpowerServer {
         let _activity =
             ToolActivityGuard::start(&self.status, format!("press_keys({})", params.keys));
         self.backend.guard_mutation().await?;
+        self.backend.guard_key_chord(&params.keys)?;
         let prefetched = if let Some(win_id) = params.target_window {
             Some(self.backend.windows().ensure_focused(win_id).await?)
         } else {
@@ -613,6 +655,7 @@ impl SuperpowerServer {
         let _activity =
             ToolActivityGuard::start(&self.status, format!("hold_keys({})", params.keys));
         self.backend.guard_mutation().await?;
+        self.backend.guard_key_chord(&params.keys)?;
         self.backend.guard_focused_window().await?;
         let (_, input) = self.backend.ensure_session().await?;
         let max_secs = self.backend.policy().input_timing.max_hold_secs.max(1) as f64;
@@ -622,6 +665,7 @@ impl SuperpowerServer {
     }
 
     pub(crate) async fn exec_get_clipboard(&self) -> Result<String, ErrorData> {
+        self.backend.guard_clipboard_read()?;
         let _ = self.backend.ensure_session().await;
         Ok(self.backend.clipboard().get_text().await?)
     }
@@ -899,7 +943,8 @@ impl SuperpowerServer {
             input.press_keys("ctrl+a", 1).await?;
             input.press_keys("BackSpace", 1).await?;
         }
-        input.type_text_with_mode(&params.text, human_like).await?;
+        self.type_text_smart(&input, &params.text, human_like, Some(&prefetched))
+            .await?;
         if params.submit.unwrap_or(false) {
             input.press_keys("Return", 1).await?;
         }

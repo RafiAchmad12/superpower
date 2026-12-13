@@ -131,3 +131,48 @@ fn read_only_policy_blocks_mutating_tools_over_stdio() {
 
     let _ = fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn compact_profile_exposes_15_universal_tools_and_blocks_dangerous_chords() {
+    let cfg = temp_config_home("compact");
+    let app_dir = cfg.join("superpower-mcp");
+    fs::create_dir_all(&app_dir).unwrap();
+    fs::write(
+        app_dir.join("policy.json"),
+        r#"{"block_clipboard_read":true}"#,
+    )
+    .unwrap();
+
+    let responses = run_mcp_session_args(
+        &cfg,
+        &["--profile", "compact"],
+        &[
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"e2e","version":"1.0"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"press_keys","arguments":{"keys":"ctrl+alt+delete"}}}"#,
+        ],
+    );
+
+    assert_eq!(responses.len(), 3);
+    let instructions = responses[0]["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("compact universal profile"));
+
+    let tools = responses[1]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 15);
+    let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    for expected in ["click_element", "type_into", "list_windows", "wait_for"] {
+        assert!(
+            names.contains(&expected),
+            "compact profile missing {expected}"
+        );
+    }
+
+    let err_msg = responses[2]["error"]["message"].as_str().unwrap();
+    assert!(
+        err_msg.contains("blocked dangerous key chord"),
+        "expected blocked chord error, got: {err_msg}"
+    );
+
+    let _ = fs::remove_dir_all(&cfg);
+}

@@ -1,9 +1,10 @@
 use std::{
+    collections::VecDeque,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 
 use ashpd::desktop::{Session, remote_desktop::RemoteDesktop};
@@ -22,9 +23,26 @@ use crate::{
     config::{AppPaths, SafetyPolicy},
     perception::atspi_tree::{AtspiInspector, UiElement},
     safety::guardrails::{
-        check_element_typing_allowed, check_mutation_allowed, check_window_allowed,
+        check_clipboard_read_allowed, check_element_typing_allowed, check_key_chord_allowed,
+        check_mutation_allowed, check_window_allowed,
     },
 };
+
+const TERMINAL_APP_MARKERS: &[&str] = &[
+    "ptyxis",
+    "gnome-terminal",
+    "konsole",
+    "kitty",
+    "alacritty",
+    "wezterm",
+    "foot",
+    "tilix",
+    "terminator",
+    "xterm",
+    "xfce4-terminal",
+    "mate-terminal",
+    "ghostty",
+];
 
 struct ActiveSession {
     _session: Arc<Session<RemoteDesktop>>,
@@ -45,6 +63,7 @@ struct CachedPolicy {
 pub struct UbuntuBackend {
     paths: AppPaths,
     policy_cache: Arc<std::sync::Mutex<CachedPolicy>>,
+    action_window: Arc<std::sync::Mutex<VecDeque<Instant>>>,
     session: Arc<Mutex<Option<ActiveSession>>>,
     clipboard: Arc<DesktopClipboard>,
     windows: Arc<UbuntuWindowManager>,
@@ -74,6 +93,7 @@ impl UbuntuBackend {
         Self {
             paths,
             policy_cache: Arc::new(std::sync::Mutex::new(CachedPolicy { mtime, policy })),
+            action_window: Arc::new(std::sync::Mutex::new(VecDeque::new())),
             session: Arc::new(Mutex::new(None)),
             clipboard: Arc::new(DesktopClipboard::new()),
             windows: Arc::new(UbuntuWindowManager::new()),
@@ -288,7 +308,41 @@ impl UbuntuBackend {
     pub async fn guard_mutation(&self) -> Result<(), BackendError> {
         let paused = self.is_paused().await;
         let policy = self.policy();
-        check_mutation_allowed(&policy, paused, Some(&self.paths.policy_file))
+        check_mutation_allowed(&policy, paused, Some(&self.paths.policy_file))?;
+        if let Ok(mut window) = self.action_window.lock() {
+            check_rate_limit(&mut window, Instant::now(), policy.max_actions_per_minute)?;
+        }
+        Ok(())
+    }
+
+    pub fn guard_key_chord(&self, keys: &str) -> Result<(), BackendError> {
+        let policy = self.policy();
+        check_key_chord_allowed(&policy, keys)
+    }
+
+    pub fn guard_clipboard_read(&self) -> Result<(), BackendError> {
+        let policy = self.policy();
+        check_clipboard_read_allowed(&policy, Some(&self.paths.policy_file))
+    }
+
+    /// Returns true if the focused window looks like a terminal emulator (which uses `ctrl+shift+v` for paste).
+    pub async fn is_focused_terminal(&self, prefetched: Option<&[WindowInfo]>) -> bool {
+        let check = |windows: &[WindowInfo]| {
+            windows.iter().find(|w| w.is_focused).is_some_and(|w| {
+                let app_l = w.app_id.to_ascii_lowercase();
+                let title_l = w.title.to_ascii_lowercase();
+                TERMINAL_APP_MARKERS
+                    .iter()
+                    .any(|m| app_l.contains(m) || title_l.contains(m))
+            })
+        };
+        if let Some(windows) = prefetched {
+            return check(windows);
+        }
+        self.list_windows()
+            .await
+            .map(|w| check(&w))
+            .unwrap_or(false)
     }
 
     pub async fn guard_focused_window(&self) -> Result<(), BackendError> {
@@ -339,5 +393,57 @@ impl UbuntuBackend {
     pub fn guard_element_typing(&self, el: &UiElement) -> Result<(), BackendError> {
         let policy = self.policy();
         check_element_typing_allowed(&policy, el)
+    }
+}
+
+fn check_rate_limit(
+    window: &mut VecDeque<Instant>,
+    now: Instant,
+    max_per_minute: u32,
+) -> Result<(), BackendError> {
+    if max_per_minute == 0 {
+        return Ok(());
+    }
+    let cutoff = Duration::from_secs(60);
+    while let Some(&front) = window.front() {
+        if now.duration_since(front) >= cutoff {
+            window.pop_front();
+        } else {
+            break;
+        }
+    }
+    if window.len() >= max_per_minute as usize {
+        let retry_secs = window
+            .front()
+            .map(|&oldest| {
+                cutoff
+                    .saturating_sub(now.duration_since(oldest))
+                    .as_secs()
+                    .max(1)
+            })
+            .unwrap_or(1);
+        return Err(BackendError::PermissionDenied(format!(
+            "runaway-loop circuit breaker tripped ({max_per_minute} actions/min limit); wait ~{retry_secs}s or raise max_actions_per_minute in policy.json"
+        )));
+    }
+    window.push_back(now);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_limit_circuit_breaker_trips_and_recovers() {
+        let mut window = VecDeque::new();
+        let t0 = Instant::now();
+        assert!(check_rate_limit(&mut window, t0, 2).is_ok());
+        assert!(check_rate_limit(&mut window, t0 + Duration::from_secs(1), 2).is_ok());
+        assert!(check_rate_limit(&mut window, t0 + Duration::from_secs(2), 2).is_err());
+        // Once the 60s sliding window advances past t0, actions succeed again.
+        assert!(check_rate_limit(&mut window, t0 + Duration::from_secs(61), 2).is_ok());
+        // Limit 0 disables the breaker.
+        assert!(check_rate_limit(&mut window, t0 + Duration::from_secs(61), 0).is_ok());
     }
 }
