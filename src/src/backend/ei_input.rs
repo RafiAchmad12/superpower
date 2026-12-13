@@ -9,7 +9,6 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use enumflags2::BitFlags;
 use futures_util::StreamExt;
 use reis::{
     ei,
@@ -685,6 +684,3 @@ fn now_micros() -> u64 {
         .map(|d| d.as_micros() as u64)
         .unwrap_or(0)
 }
-
-#[allow(dead_code)]
-fn _check_bitflags(_: BitFlags<DeviceCapability>) {}

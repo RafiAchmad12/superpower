@@ -6,7 +6,10 @@ use zbus::{Connection, OwnedObjectPath, Proxy};
 
 use crate::backend::{
     traits::{BackendError, Rect},
-    windows_gnome::has_atspi_state,
+    windows_gnome::{
+        ATSPI_STATE_ACTIVE, ATSPI_STATE_EDITABLE, ATSPI_STATE_ENABLED, ATSPI_STATE_FOCUSED,
+        ATSPI_STATE_SHOWING, ATSPI_STATE_VISIBLE, has_atspi_state,
+    },
 };
 
 const ATSPI_REGISTRY_DEST: &str = "org.a11y.atspi.Registry";
@@ -15,12 +18,6 @@ const ATSPI_ACCESSIBLE_IFACE: &str = "org.a11y.atspi.Accessible";
 const ATSPI_COMPONENT_IFACE: &str = "org.a11y.atspi.Component";
 const ATSPI_ACTION_IFACE: &str = "org.a11y.atspi.Action";
 
-const ATSPI_STATE_ACTIVE: usize = 1;
-const ATSPI_STATE_EDITABLE: usize = 6;
-const ATSPI_STATE_ENABLED: usize = 7;
-const ATSPI_STATE_FOCUSED: usize = 11;
-const ATSPI_STATE_SHOWING: usize = 26;
-const ATSPI_STATE_VISIBLE: usize = 29;
 const ATSPI_COORD_SCREEN: u32 = 0;
 
 const DEFAULT_MAX_DEPTH: usize = 8;

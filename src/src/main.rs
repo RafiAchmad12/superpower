@@ -151,7 +151,6 @@ fn run_doctor(paths: &AppPaths) -> Result<()> {
         "wl-paste",
         "ydotool",
         "gio",
-        "python3",
     ] {
         let present = command_exists(bin);
         println!(

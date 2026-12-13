@@ -1,6 +1,6 @@
 use std::process::Stdio;
 
-use image::{DynamicImage, GenericImageView, ImageEncoder, codecs::png::PngEncoder, imageops};
+use image::{DynamicImage, ImageEncoder, codecs::png::PngEncoder, imageops};
 use serde::{Deserialize, Serialize};
 use tokio::{io::AsyncWriteExt, process::Command};
 
@@ -266,12 +266,6 @@ fn to_match(text: String, confidence: f32, bounds: Rect) -> OcrMatch {
         center_x: f64::from(bounds.x) + f64::from(bounds.width) / 2.0,
         center_y: f64::from(bounds.y) + f64::from(bounds.height) / 2.0,
     }
-}
-
-/// Keeps unused import warning away when `GenericImageView` is only used for dimensions.
-#[allow(dead_code)]
-fn _dims(img: &DynamicImage) -> (u32, u32) {
-    img.dimensions()
 }
 
 #[cfg(test)]

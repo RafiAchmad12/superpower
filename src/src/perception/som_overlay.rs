@@ -82,7 +82,7 @@ pub fn render_ruler_overlay(
     };
     let minor_step = (major_step / 2).max(10);
 
-    // Subtle blended grid lines on major steps + crisp edge ticks on minor/major steps.
+    // Subtle blended grid lines on major (200px) & minor (100px) steps + compact edge labels.
     let first_x = ((origin_x + minor_step - 1) / minor_step) * minor_step;
     let end_x = origin_x + desktop_w;
     for dx in (first_x..end_x).step_by(minor_step as usize) {
@@ -91,14 +91,20 @@ pub fn render_ruler_overlay(
             continue;
         }
         let is_major = dx.rem_euclid(major_step) == 0;
-        let tick_len = if is_major { 10 } else { 5 };
-        if is_major {
-            for y in (tick_len..h).step_by(2) {
-                blend_pixel(&mut canvas, px as u32, y as u32, Rgba([0, 210, 255, 75]));
-            }
-            if px + 28 < w {
-                draw_badge_compact(&mut canvas, px + 2, 2, &dx.to_string(), PALETTE[0]);
-            }
+        let tick_len = if is_major { 10 } else { 6 };
+        let line_alpha = if is_major { 75 } else { 32 };
+        let line_step = if is_major { 2 } else { 4 };
+        for y in (tick_len..h).step_by(line_step) {
+            blend_pixel(
+                &mut canvas,
+                px as u32,
+                y as u32,
+                Rgba([0, 210, 255, line_alpha]),
+            );
+        }
+        if px + 28 < w {
+            let border = if is_major { PALETTE[0] } else { PALETTE[2] };
+            draw_badge_compact(&mut canvas, px + 2, 2, &dx.to_string(), border);
         }
         for y in 0..tick_len.min(h) {
             canvas.put_pixel(px as u32, y as u32, Rgba([255, 220, 60, 255]));
@@ -113,14 +119,20 @@ pub fn render_ruler_overlay(
             continue;
         }
         let is_major = dy.rem_euclid(major_step) == 0;
-        let tick_len = if is_major { 10 } else { 5 };
-        if is_major {
-            for x in (tick_len..w).step_by(2) {
-                blend_pixel(&mut canvas, x as u32, py as u32, Rgba([0, 210, 255, 75]));
-            }
-            if py + 14 < h {
-                draw_badge_compact(&mut canvas, 2, py + 2, &dy.to_string(), PALETTE[1]);
-            }
+        let tick_len = if is_major { 10 } else { 6 };
+        let line_alpha = if is_major { 75 } else { 32 };
+        let line_step = if is_major { 2 } else { 4 };
+        for x in (tick_len..w).step_by(line_step) {
+            blend_pixel(
+                &mut canvas,
+                x as u32,
+                py as u32,
+                Rgba([0, 210, 255, line_alpha]),
+            );
+        }
+        if py + 14 < h {
+            let border = if is_major { PALETTE[1] } else { PALETTE[2] };
+            draw_badge_compact(&mut canvas, 2, py + 2, &dy.to_string(), border);
         }
         for x in 0..tick_len.min(w) {
             canvas.put_pixel(x as u32, py as u32, Rgba([255, 220, 60, 255]));

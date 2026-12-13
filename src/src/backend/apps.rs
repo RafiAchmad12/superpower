@@ -154,10 +154,7 @@ pub async fn launch_application(app: &DesktopApp) -> Result<(), BackendError> {
 
 /// Opens a file path, `~/...` path, directory, or URL with its default handler.
 pub async fn open_target(target: &str) -> Result<String, BackendError> {
-    let expanded = expand_tilde(target.trim())?;
-    if expanded.is_empty() {
-        return Err(BackendError::InvalidTarget("target cannot be empty".into()));
-    }
+    let expanded = validate_open_target(target)?;
 
     if command_succeeds("gio", &["open".into(), expanded.clone()]).await {
         return Ok(expanded);
@@ -169,6 +166,33 @@ pub async fn open_target(target: &str) -> Result<String, BackendError> {
     Err(BackendError::Unavailable(format!(
         "failed to open '{expanded}' via gio or xdg-open"
     )))
+}
+
+fn validate_open_target(target: &str) -> Result<String, BackendError> {
+    let expanded = expand_tilde(target.trim())?;
+    if expanded.is_empty() {
+        return Err(BackendError::InvalidTarget("target cannot be empty".into()));
+    }
+    if expanded.starts_with('-') {
+        return Err(BackendError::InvalidTarget(
+            "target cannot start with '-'".into(),
+        ));
+    }
+    if expanded.chars().any(|c| c.is_control()) {
+        return Err(BackendError::InvalidTarget(
+            "target cannot contain control characters".into(),
+        ));
+    }
+    let lower = expanded.to_ascii_lowercase();
+    if ["javascript:", "vbscript:", "data:"]
+        .iter()
+        .any(|scheme| lower.starts_with(scheme))
+    {
+        return Err(BackendError::PermissionDenied(format!(
+            "blocked unsafe URI scheme in open target: '{expanded}'"
+        )));
+    }
+    Ok(expanded)
 }
 
 async fn command_succeeds(bin: &str, args: &[String]) -> bool {
@@ -327,7 +351,7 @@ pub fn parse_desktop_exec_args(exec: &str) -> Vec<String> {
     args
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn strip_desktop_field_codes(exec: &str) -> String {
     parse_desktop_exec_args(exec).join(" ")
 }
@@ -419,5 +443,19 @@ NoDisplay=true
         assert!(find_application(&apps, "nonexistent").is_none());
         let hints = suggest_applications(&apps, "chorme");
         assert!(hints.iter().any(|h| h.contains("google-chrome")));
+    }
+
+    #[test]
+    fn validates_open_target_safely() {
+        assert!(validate_open_target("").is_err());
+        assert!(validate_open_target("-rf").is_err());
+        assert!(validate_open_target("--help").is_err());
+        assert!(validate_open_target("foo\nbar").is_err());
+        assert!(validate_open_target("javascript:alert(1)").is_err());
+        assert!(validate_open_target("DATA:text/html,hi").is_err());
+        assert_eq!(
+            validate_open_target("https://example.com").unwrap(),
+            "https://example.com"
+        );
     }
 }

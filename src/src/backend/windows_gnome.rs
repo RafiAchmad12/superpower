@@ -22,12 +22,15 @@ const ATSPI_ROOT_PATH: &str = "/org/a11y/atspi/accessible/root";
 const ATSPI_ACCESSIBLE_IFACE: &str = "org.a11y.atspi.Accessible";
 const ATSPI_COMPONENT_IFACE: &str = "org.a11y.atspi.Component";
 
-const ATSPI_ROLE_DIALOG: u32 = 14;
-const ATSPI_ROLE_FRAME: u32 = 22;
-const ATSPI_ROLE_WINDOW: u32 = 68;
-const ATSPI_STATE_ACTIVE: usize = 1;
-const ATSPI_STATE_SHOWING: usize = 26;
-const ATSPI_STATE_VISIBLE: usize = 29;
+const ATSPI_ROLE_DIALOG: u32 = 16;
+const ATSPI_ROLE_FRAME: u32 = 23;
+const ATSPI_ROLE_WINDOW: u32 = 69;
+pub(crate) const ATSPI_STATE_ACTIVE: usize = 1;
+pub(crate) const ATSPI_STATE_EDITABLE: usize = 7;
+pub(crate) const ATSPI_STATE_ENABLED: usize = 8;
+pub(crate) const ATSPI_STATE_FOCUSED: usize = 12;
+pub(crate) const ATSPI_STATE_SHOWING: usize = 25;
+pub(crate) const ATSPI_STATE_VISIBLE: usize = 30;
 const ATSPI_COORD_SCREEN: u32 = 0;
 
 #[derive(Debug, Clone)]
@@ -539,6 +542,11 @@ mod tests {
         assert!(has_atspi_state(&states, ATSPI_STATE_SHOWING));
         assert!(!has_atspi_state(&states, ATSPI_STATE_VISIBLE));
         assert!(!has_atspi_state(&states, 100));
+        assert_eq!(ATSPI_ROLE_DIALOG, 16);
+        assert_eq!(ATSPI_ROLE_FRAME, 23);
+        assert_eq!(ATSPI_ROLE_WINDOW, 69);
+        assert_eq!(ATSPI_STATE_SHOWING, 25);
+        assert_eq!(ATSPI_STATE_VISIBLE, 30);
     }
 
     #[test]

@@ -45,6 +45,20 @@ pub struct UbuntuBackend {
 
 impl UbuntuBackend {
     pub fn new(paths: AppPaths) -> Self {
+        if paths.pause_file.exists() && std::env::var_os("SUPERPOWER_START_PAUSED").is_none() {
+            if let Err(err) = std::fs::remove_file(&paths.pause_file) {
+                tracing::warn!(
+                    path = %paths.pause_file.display(),
+                    error = %err,
+                    "failed to clear stale pause file on startup"
+                );
+            } else {
+                tracing::info!(
+                    path = %paths.pause_file.display(),
+                    "cleared stale pause file from previous session"
+                );
+            }
+        }
         let policy = paths.load_policy().unwrap_or_default();
         Self {
             paths,
