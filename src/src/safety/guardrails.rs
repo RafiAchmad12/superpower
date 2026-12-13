@@ -1,33 +1,28 @@
+use std::path::Path;
+
 use crate::{
     backend::traits::{BackendError, WindowInfo},
     config::SafetyPolicy,
     perception::atspi_tree::UiElement,
 };
 
-const SENSITIVE_DIALOG_MARKERS: &[&str] = &[
-    "authentication required",
-    "polkit",
-    "org.freedesktop.policykit",
-    "unlock keyring",
-    "unlock login keyring",
-    "pinentry",
-    "sudo password",
-    "enter passphrase",
-];
-
 /// Validates whether mutating automation is permitted under the active `SafetyPolicy`.
 pub fn check_mutation_allowed(
     policy: &SafetyPolicy,
     paused_by_user: bool,
+    policy_path: Option<&Path>,
 ) -> Result<(), BackendError> {
     if policy.read_only {
-        return Err(BackendError::PermissionDenied(
-            "read_only safety policy is enabled in ~/.config/superpower-mcp/policy.json".into(),
-        ));
+        let location = policy_path
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "policy.json".to_string());
+        return Err(BackendError::PermissionDenied(format!(
+            "read_only safety policy is enabled in {location}; set \"read_only\": false to allow input"
+        )));
     }
     if policy.pause_on_human_override && paused_by_user {
         return Err(BackendError::PermissionDenied(
-            "automation paused by user/compositor; resume remote control to continue".into(),
+            "automation paused by user/compositor; click Resume in the top-bar indicator or clear the pause file to continue".into(),
         ));
     }
     Ok(())
@@ -42,16 +37,17 @@ pub fn check_window_allowed(policy: &SafetyPolicy, win: &WindowInfo) -> Result<(
         let needle = blocked.trim().to_lowercase();
         if !needle.is_empty() && (title_l.contains(&needle) || app_l.contains(&needle)) {
             return Err(BackendError::PermissionDenied(format!(
-                "blocked interaction with sensitive app '{}' ({:?})",
+                "blocked interaction with sensitive app '{}' ({:?}); ask the user directly or adjust blocked_apps in policy.json",
                 win.app_id, win.title
             )));
         }
     }
 
     if policy.block_password_fields
-        && SENSITIVE_DIALOG_MARKERS
-            .iter()
-            .any(|m| title_l.contains(m) || app_l.contains(m))
+        && policy.sensitive_dialog_markers.iter().any(|m| {
+            let needle = m.trim().to_lowercase();
+            !needle.is_empty() && (title_l.contains(&needle) || app_l.contains(&needle))
+        })
     {
         return Err(BackendError::PermissionDenied(format!(
             "blocked automated input into system authentication/credential dialog ({:?}); ask the user directly",
@@ -99,11 +95,11 @@ mod tests {
     #[test]
     fn enforces_read_only_and_human_pause() {
         let mut policy = SafetyPolicy::default();
-        assert!(check_mutation_allowed(&policy, false).is_ok());
-        assert!(check_mutation_allowed(&policy, true).is_err());
+        assert!(check_mutation_allowed(&policy, false, None).is_ok());
+        assert!(check_mutation_allowed(&policy, true, None).is_err());
 
         policy.read_only = true;
-        assert!(check_mutation_allowed(&policy, false).is_err());
+        assert!(check_mutation_allowed(&policy, false, None).is_err());
     }
 
     #[test]

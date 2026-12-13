@@ -100,14 +100,27 @@ impl KeyMapLookup {
             "space" => "space",
             "backspace" => "BackSpace",
             "del" | "delete" => "Delete",
+            "ins" | "insert" => "Insert",
             "up" => "Up",
             "down" => "Down",
             "left" => "Left",
             "right" => "Right",
             "home" => "Home",
             "end" => "End",
-            "pageup" | "page_up" | "prior" => "Prior",
-            "pagedown" | "page_down" | "next" => "Next",
+            "pgup" | "pageup" | "page_up" | "prior" => "Prior",
+            "pgdn" | "pagedown" | "page_down" | "next" => "Next",
+            "capslock" | "caps_lock" => "Caps_Lock",
+            "print" | "printscreen" | "prtsc" => "Print",
+            "plus" => "plus",
+            "minus" => "minus",
+            "equal" | "equals" => "equal",
+            "slash" => "slash",
+            "backslash" => "backslash",
+            "comma" => "comma",
+            "period" | "dot" => "period",
+            "semicolon" => "semicolon",
+            "bracketleft" => "bracketleft",
+            "bracketright" => "bracketright",
             "super" | "meta" | "command" | "cmd" | "win" => "Super_L",
             "ctrl" | "control" => "Control_L",
             "alt" => "Alt_L",
@@ -129,24 +142,41 @@ impl KeyMapLookup {
         None
     }
 
-    /// Parses a chord like `"ctrl+shift+t"` or `"Return"` into `(modifiers, main_key)`.
+    /// Parses a chord like `"ctrl+shift+t"`, `"ctrl++"`, or `"Return"` into `(modifiers, main_key)`.
     pub fn parse_chord(
         &self,
         chord: &str,
     ) -> Result<(Vec<KeyModifier>, ResolvedKey), BackendError> {
-        let parts: Vec<&str> = chord
-            .split('+')
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .collect();
-        if parts.is_empty() {
+        let trimmed = chord.trim();
+        if trimmed.is_empty() {
             return Err(BackendError::InvalidTarget(
                 "empty key specification".into(),
             ));
         }
 
+        // Preserve trailing `+` as the literal plus key (e.g. `"+"` or `"ctrl++"`).
+        let (mod_prefix, key_part) = if trimmed == "+" {
+            ("", "+")
+        } else if let Some(prefix) = trimmed.strip_suffix("++") {
+            (prefix, "+")
+        } else if let Some((prefix, last)) = trimmed.rsplit_once('+') {
+            (prefix, last.trim())
+        } else {
+            ("", trimmed)
+        };
+
+        if key_part.is_empty() {
+            return Err(BackendError::InvalidTarget(format!(
+                "missing main key in chord '{chord}'"
+            )));
+        }
+
         let mut modifiers = Vec::new();
-        for &part in &parts[..parts.len() - 1] {
+        for part in mod_prefix
+            .split('+')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
             match part.to_ascii_lowercase().as_str() {
                 "ctrl" | "control" => modifiers.push(KeyModifier::Ctrl),
                 "shift" => modifiers.push(KeyModifier::Shift),
@@ -160,7 +190,6 @@ impl KeyMapLookup {
             }
         }
 
-        let key_part = parts[parts.len() - 1];
         let resolved = self.resolve_key_name(key_part).ok_or_else(|| {
             BackendError::InvalidTarget(format!("unknown key '{key_part}' in chord '{chord}'"))
         })?;
@@ -291,6 +320,14 @@ mod tests {
         let (mods2, ret) = map.parse_chord("Return").unwrap();
         assert!(mods2.is_empty());
         assert_eq!(ret.evdev_code, 28);
+
+        let (mods3, plus_key) = map.parse_chord("ctrl++").unwrap();
+        assert_eq!(mods3, vec![KeyModifier::Ctrl]);
+        assert!(plus_key.needs_shift);
+
+        let (mods4, solo_plus) = map.parse_chord("+").unwrap();
+        assert!(mods4.is_empty());
+        assert_eq!(solo_plus.evdev_code, plus_key.evdev_code);
 
         assert!(map.parse_chord("bogus+x").is_err());
     }

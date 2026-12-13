@@ -30,8 +30,10 @@ pub fn crop_image(img: &DynamicImage, region: Rect) -> Result<DynamicImage, Back
         )));
     }
 
-    let w = region.width.min(img_w - x);
-    let h = region.height.min(img_h - y);
+    let right = (i64::from(region.x) + i64::from(region.width)).clamp(0, i64::from(img_w)) as u32;
+    let bottom = (i64::from(region.y) + i64::from(region.height)).clamp(0, i64::from(img_h)) as u32;
+    let w = right.saturating_sub(x);
+    let h = bottom.saturating_sub(y);
     if w == 0 || h == 0 {
         return Err(BackendError::InvalidTarget(
             "clamped crop region has zero area".into(),
@@ -69,16 +71,25 @@ pub fn downscale_to_max_width(img: &DynamicImage, max_width: u32) -> (DynamicIma
     (resized, f64::from(actual_w) / f64::from(orig_w))
 }
 
-/// Encodes a `DynamicImage` into JPEG, PNG, or lossless/fast WebP bytes.
+/// Encodes a `DynamicImage` into JPEG, PNG, or lossless WebP bytes with default JPEG quality.
 pub fn encode_image(
     img: &DynamicImage,
     format: ImageFormat,
+) -> Result<(Vec<u8>, &'static str), BackendError> {
+    encode_image_with_quality(img, format, DEFAULT_JPEG_QUALITY)
+}
+
+/// Encodes a `DynamicImage` into JPEG (using `jpeg_quality` 1..=100), PNG, or lossless WebP bytes.
+pub fn encode_image_with_quality(
+    img: &DynamicImage,
+    format: ImageFormat,
+    jpeg_quality: u8,
 ) -> Result<(Vec<u8>, &'static str), BackendError> {
     let mut out = Vec::new();
     match format {
         ImageFormat::Jpeg => {
             let rgb = img.to_rgb8();
-            let encoder = JpegEncoder::new_with_quality(&mut out, DEFAULT_JPEG_QUALITY);
+            let encoder = JpegEncoder::new_with_quality(&mut out, jpeg_quality.clamp(1, 100));
             encoder
                 .write_image(
                     rgb.as_raw(),
@@ -245,5 +256,22 @@ mod tests {
         let (same, r_same) = downscale_to_max_width(&img, 0);
         assert_eq!(same.width(), 1920);
         assert!((r_same - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn negative_crop_origin_shrinks_dimensions_instead_of_shifting() {
+        let img = sample_image(100, 100);
+        let cropped = crop_image(
+            &img,
+            Rect {
+                x: -20,
+                y: -10,
+                width: 50,
+                height: 40,
+            },
+        )
+        .unwrap();
+        assert_eq!(cropped.width(), 30);
+        assert_eq!(cropped.height(), 30);
     }
 }

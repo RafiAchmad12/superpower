@@ -2,9 +2,10 @@ use std::{
     os::fd::{AsRawFd, OwnedFd},
     process::Stdio,
     sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use ashpd::desktop::screenshot::Screenshot;
@@ -18,12 +19,14 @@ use tokio::{
 
 use crate::{
     backend::traits::{BackendError, BoxFuture, CapturedFrame, ImageFormat, Rect, ScreenCapture},
-    perception::image_codec::{crop_image, encode_image, fast_frame_hash},
+    perception::image_codec::{
+        crop_image, encode_image, encode_image_with_quality, fast_frame_hash,
+    },
 };
 
 #[derive(Clone)]
 struct CachedFrame {
-    image: DynamicImage,
+    image: Arc<DynamicImage>,
     hash: u64,
     source: &'static str,
 }
@@ -32,12 +35,14 @@ struct CachedFrame {
 /// falling back transparently to `org.freedesktop.portal.Screenshot`.
 pub struct PortalScreenCapture {
     latest: Arc<RwLock<Option<CachedFrame>>>,
+    stream_alive: Arc<AtomicBool>,
     last_returned_hash: AtomicU64,
     stream_task: Mutex<Option<AbortHandle>>,
 }
 
 impl Drop for PortalScreenCapture {
     fn drop(&mut self) {
+        self.stream_alive.store(false, Ordering::Relaxed);
         if let Ok(mut guard) = self.stream_task.try_lock()
             && let Some(handle) = guard.take()
         {
@@ -50,6 +55,7 @@ impl PortalScreenCapture {
     pub fn new() -> Self {
         Self {
             latest: Arc::new(RwLock::new(None)),
+            stream_alive: Arc::new(AtomicBool::new(false)),
             last_returned_hash: AtomicU64::new(0),
             stream_task: Mutex::new(None),
         }
@@ -58,7 +64,10 @@ impl PortalScreenCapture {
     /// Starts a background PipeWire frame reader using `gst-launch-1.0` + `pipewiresrc` + `pnmenc`
     /// so physical dimensions and monitor changes are handled dynamically without orphaned processes.
     pub async fn start_pipewire_stream(&self, pipewire_fd: OwnedFd, node_id: u32) {
-        if !gst_pipewire_available() {
+        let caps = tokio::task::spawn_blocking(gst_pipewire_caps)
+            .await
+            .unwrap_or_default();
+        if !caps.can_stream {
             tracing::info!(
                 "gst-launch-1.0/pipewiresrc/pnmenc unavailable; using portal screenshot capture"
             );
@@ -70,9 +79,24 @@ impl PortalScreenCapture {
             prev.abort();
         }
 
+        self.stream_alive.store(true, Ordering::Relaxed);
         let latest = Arc::clone(&self.latest);
+        let alive = Arc::clone(&self.stream_alive);
+        let use_videorate = caps.has_videorate;
         let handle = tokio::spawn(async move {
-            if let Err(err) = run_gst_pipewire_reader(pipewire_fd, node_id, latest).await {
+            let res =
+                run_gst_pipewire_reader(pipewire_fd, node_id, Arc::clone(&latest), use_videorate)
+                    .await;
+            alive.store(false, Ordering::Relaxed);
+            // Clear stale PipeWire frame so subsequent captures fall back cleanly to portal screenshot.
+            let mut guard = latest.write().await;
+            if guard
+                .as_ref()
+                .is_some_and(|f| f.source == "pipewire-stream")
+            {
+                *guard = None;
+            }
+            if let Err(err) = res {
                 tracing::warn!(error = %err, "PipeWire GStreamer stream stopped; falling back to portal screenshot");
             }
         });
@@ -94,36 +118,45 @@ impl PortalScreenCapture {
         &self,
         region: Option<Rect>,
         format: ImageFormat,
+        jpeg_quality: u8,
         transform: F,
-    ) -> Result<CapturedFrame, BackendError>
+    ) -> Result<(CapturedFrame, u32, u32), BackendError>
     where
         F: FnOnce(&DynamicImage) -> DynamicImage + Send + 'static,
     {
         let frame = self.acquire_frame().await?;
         let changed = self.mark_changed(frame.hash);
         let source = frame.source.to_string();
+        let desktop_w = frame.image.width();
+        let desktop_h = frame.image.height();
         let (width, height, bytes, mime_type) = tokio::task::spawn_blocking(move || {
-            let base = match region {
-                Some(r) => crop_image(&frame.image, r)?,
-                None => frame.image,
+            let transformed = match region {
+                Some(r) => {
+                    let cropped = crop_image(&frame.image, r)?;
+                    transform(&cropped)
+                }
+                None => transform(&frame.image),
             };
-            let transformed = transform(&base);
             let width = transformed.width();
             let height = transformed.height();
-            let (bytes, mime_type) = encode_image(&transformed, format)?;
+            let (bytes, mime_type) = encode_image_with_quality(&transformed, format, jpeg_quality)?;
             Ok::<(u32, u32, Vec<u8>, &'static str), BackendError>((width, height, bytes, mime_type))
         })
         .await
         .map_err(|e| BackendError::Internal(format!("image encode task panicked: {e}")))??;
 
-        Ok(CapturedFrame {
-            width,
-            height,
-            mime_type: mime_type.to_string(),
-            bytes,
-            changed,
-            source,
-        })
+        Ok((
+            CapturedFrame {
+                width,
+                height,
+                mime_type: mime_type.to_string(),
+                bytes,
+                changed,
+                source,
+            },
+            desktop_w,
+            desktop_h,
+        ))
     }
 
     /// Returns a raw `DynamicImage` (optionally cropped) along with its desktop `(x, y)` offset.
@@ -137,12 +170,18 @@ impl PortalScreenCapture {
                 let cropped = crop_image(&frame.image, r)?;
                 Ok((cropped, r.x.max(0), r.y.max(0), frame.hash))
             }
-            None => Ok((frame.image, 0, 0, frame.hash)),
+            None => Ok(((*frame.image).clone(), 0, 0, frame.hash)),
         }
     }
 
-    /// Returns the hash of the most recently acquired frame (or acquires one).
+    /// Returns the hash of the most recently acquired frame without cloning image pixels when streaming.
     pub async fn capture_frame_hash(&self) -> Result<u64, BackendError> {
+        if self.stream_alive.load(Ordering::Relaxed)
+            && let Some(frame) = self.latest.read().await.as_ref()
+            && frame.source == "pipewire-stream"
+        {
+            return Ok(frame.hash);
+        }
         Ok(self.acquire_frame().await?.hash)
     }
 
@@ -172,15 +211,16 @@ impl PortalScreenCapture {
             if start.elapsed() >= timeout {
                 return Ok(false);
             }
-            let is_streaming = self
-                .latest
-                .read()
-                .await
-                .as_ref()
-                .is_some_and(|f| f.source == "pipewire-stream");
+            let is_streaming = self.stream_alive.load(Ordering::Relaxed)
+                && self
+                    .latest
+                    .read()
+                    .await
+                    .as_ref()
+                    .is_some_and(|f| f.source == "pipewire-stream");
             let poll_ms = if is_streaming { 100 } else { 600 };
             tokio::time::sleep(tokio::time::Duration::from_millis(poll_ms)).await;
-            let current_hash = self.acquire_frame().await?.hash;
+            let current_hash = self.capture_frame_hash().await?;
             if current_hash != last_hash {
                 last_hash = current_hash;
                 unchanged_since = tokio::time::Instant::now();
@@ -189,42 +229,40 @@ impl PortalScreenCapture {
     }
 
     async fn acquire_frame(&self) -> Result<CachedFrame, BackendError> {
-        if let Some(frame) = self.latest.read().await.clone()
+        if self.stream_alive.load(Ordering::Relaxed)
+            && let Some(frame) = self.latest.read().await.clone()
             && frame.source == "pipewire-stream"
         {
             return Ok(frame);
         }
 
-        // Fallback: XDG Screenshot portal (non-interactive).
-        let response = Screenshot::request()
-            .interactive(false)
-            .modal(false)
-            .send()
-            .await
-            .map_err(|e| {
-                BackendError::Unavailable(format!("Screenshot portal request failed: {e}"))
-            })?
-            .response()
-            .map_err(|e| {
-                BackendError::PermissionDenied(format!("Screenshot portal denied: {e}"))
-            })?;
+        // Fallback: XDG Screenshot portal (non-interactive, bounded by timeout).
+        let response = tokio::time::timeout(
+            Duration::from_secs(6),
+            Screenshot::request().interactive(false).modal(false).send(),
+        )
+        .await
+        .map_err(|_| BackendError::Unavailable("Screenshot portal request timed out".into()))?
+        .map_err(|e| BackendError::Unavailable(format!("Screenshot portal request failed: {e}")))?
+        .response()
+        .map_err(|e| BackendError::PermissionDenied(format!("Screenshot portal denied: {e}")))?;
 
         let path = file_uri_to_path(response.uri().as_str())?;
 
-        let img = tokio::task::spawn_blocking(move || {
+        let (img, hash) = tokio::task::spawn_blocking(move || {
             let loaded = image::open(&path).map_err(|e| {
                 BackendError::Internal(format!("decoding screenshot {}: {e}", path.display()))
             })?;
             let _ = std::fs::remove_file(&path);
-            Ok::<DynamicImage, BackendError>(loaded)
+            let rgba = loaded.to_rgba8();
+            let hash = fast_frame_hash(rgba.as_raw(), loaded.width(), loaded.height());
+            Ok::<(DynamicImage, u64), BackendError>((loaded, hash))
         })
         .await
         .map_err(|e| BackendError::Internal(format!("screenshot decode task panicked: {e}")))??;
 
-        let rgba = img.to_rgba8();
-        let hash = fast_frame_hash(rgba.as_raw(), img.width(), img.height());
         let frame = CachedFrame {
-            image: img,
+            image: Arc::new(img),
             hash,
             source: "xdg-portal-screenshot",
         };
@@ -243,9 +281,17 @@ impl ScreenCapture for PortalScreenCapture {
         Box::pin(async move {
             let frame = self.acquire_frame().await?;
             let changed = self.mark_changed(frame.hash);
-            let width = frame.image.width();
-            let height = frame.image.height();
-            let (bytes, mime_type) = encode_image(&frame.image, format)?;
+            let source = frame.source.to_string();
+            let (width, height, bytes, mime_type) = tokio::task::spawn_blocking(move || {
+                let width = frame.image.width();
+                let height = frame.image.height();
+                let (bytes, mime_type) = encode_image(&frame.image, format)?;
+                Ok::<(u32, u32, Vec<u8>, &'static str), BackendError>((
+                    width, height, bytes, mime_type,
+                ))
+            })
+            .await
+            .map_err(|e| BackendError::Internal(format!("image encode task panicked: {e}")))??;
 
             Ok(CapturedFrame {
                 width,
@@ -253,7 +299,7 @@ impl ScreenCapture for PortalScreenCapture {
                 mime_type: mime_type.to_string(),
                 bytes,
                 changed,
-                source: frame.source.to_string(),
+                source,
             })
         })
     }
@@ -261,11 +307,19 @@ impl ScreenCapture for PortalScreenCapture {
     fn capture_region(&self, region: Rect, format: ImageFormat) -> BoxFuture<'_, CapturedFrame> {
         Box::pin(async move {
             let frame = self.acquire_frame().await?;
-            let cropped = crop_image(&frame.image, region)?;
             let changed = self.mark_changed(frame.hash);
-            let width = cropped.width();
-            let height = cropped.height();
-            let (bytes, mime_type) = encode_image(&cropped, format)?;
+            let source = frame.source.to_string();
+            let (width, height, bytes, mime_type) = tokio::task::spawn_blocking(move || {
+                let cropped = crop_image(&frame.image, region)?;
+                let width = cropped.width();
+                let height = cropped.height();
+                let (bytes, mime_type) = encode_image(&cropped, format)?;
+                Ok::<(u32, u32, Vec<u8>, &'static str), BackendError>((
+                    width, height, bytes, mime_type,
+                ))
+            })
+            .await
+            .map_err(|e| BackendError::Internal(format!("image encode task panicked: {e}")))??;
 
             Ok(CapturedFrame {
                 width,
@@ -273,62 +327,95 @@ impl ScreenCapture for PortalScreenCapture {
                 mime_type: mime_type.to_string(),
                 bytes,
                 changed,
-                source: frame.source.to_string(),
+                source,
             })
         })
     }
 }
 
-fn gst_pipewire_available() -> bool {
-    let has_launch = std::process::Command::new("gst-launch-1.0")
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    let has_pw = std::process::Command::new("gst-inspect-1.0")
-        .arg("pipewiresrc")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    let has_pnm = std::process::Command::new("gst-inspect-1.0")
-        .arg("pnmenc")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    has_launch && has_pw && has_pnm
+#[derive(Debug, Clone, Copy, Default)]
+struct GstPipewireCaps {
+    can_stream: bool,
+    has_videorate: bool,
+}
+
+fn gst_pipewire_caps() -> GstPipewireCaps {
+    static CAPS: OnceLock<GstPipewireCaps> = OnceLock::new();
+    *CAPS.get_or_init(|| {
+        let has_launch = std::process::Command::new("gst-launch-1.0")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        let has_pw = std::process::Command::new("gst-inspect-1.0")
+            .arg("pipewiresrc")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        let has_pnm = std::process::Command::new("gst-inspect-1.0")
+            .arg("pnmenc")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        let has_videorate = std::process::Command::new("gst-inspect-1.0")
+            .arg("videorate")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        GstPipewireCaps {
+            can_stream: has_launch && has_pw && has_pnm,
+            has_videorate,
+        }
+    })
 }
 
 async fn run_gst_pipewire_reader(
     pipewire_fd: OwnedFd,
     node_id: u32,
     latest: Arc<RwLock<Option<CachedFrame>>>,
+    use_videorate: bool,
 ) -> Result<(), BackendError> {
     let raw_fd = pipewire_fd.as_raw_fd();
-    clear_cloexec(raw_fd)?;
+    let fd_arg = format!("fd={raw_fd}");
+    let path_arg = format!("path={node_id}");
 
-    let mut child = Command::new("gst-launch-1.0")
-        .args([
-            "-q",
-            "pipewiresrc",
-            &format!("fd={raw_fd}"),
-            &format!("path={node_id}"),
-            "do-timestamp=true",
-            "!",
-            "videoconvert",
-            "!",
-            "video/x-raw,format=RGB",
-            "!",
-            "pnmenc",
-            "!",
-            "fdsink",
-            "fd=1",
-        ])
+    let mut args = vec![
+        "-q",
+        "pipewiresrc",
+        fd_arg.as_str(),
+        path_arg.as_str(),
+        "do-timestamp=true",
+        "!",
+    ];
+    if use_videorate {
+        args.extend(["videorate", "drop-only=true", "max-rate=10", "!"]);
+    }
+    args.extend([
+        "videoconvert",
+        "!",
+        "video/x-raw,format=RGB",
+        "!",
+        "pnmenc",
+        "!",
+        "fdsink",
+        "fd=1",
+    ]);
+
+    let mut cmd = Command::new("gst-launch-1.0");
+    cmd.args(args)
         .kill_on_drop(true)
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: clears FD_CLOEXEC strictly inside the forked child before exec, avoiding FD leaks in parent.
+    unsafe {
+        cmd.pre_exec(move || clear_cloexec_raw(raw_fd).map_err(std::io::Error::other));
+    }
+
+    let mut child = cmd
         .spawn()
         .map_err(|e| BackendError::Unavailable(format!("spawning gst-launch-1.0: {e}")))?;
 
@@ -347,7 +434,7 @@ async fn run_gst_pipewire_reader(
                 let hash = fast_frame_hash(&rgb, width, height);
                 if let Some(img) = RgbImage::from_raw(width, height, rgb) {
                     *latest.write().await = Some(CachedFrame {
-                        image: DynamicImage::ImageRgb8(img),
+                        image: Arc::new(DynamicImage::ImageRgb8(img)),
                         hash,
                         source: "pipewire-stream",
                     });
@@ -417,18 +504,18 @@ pub async fn read_ppm_frame<R: tokio::io::AsyncBufRead + Unpin>(
     Ok((width, height, rgb))
 }
 
-fn clear_cloexec(fd: i32) -> Result<(), BackendError> {
+fn clear_cloexec_raw(fd: i32) -> Result<(), &'static str> {
     const F_GETFD: i32 = 1;
     const F_SETFD: i32 = 2;
     const FD_CLOEXEC: i32 = 1;
-    // SAFETY: fcntl on an open OwnedFd to clear FD_CLOEXEC before child spawn.
+    // SAFETY: async-signal-safe fcntl on an inherited OwnedFd inside pre_exec before exec.
     unsafe {
         let flags = libc_fcntl(fd, F_GETFD);
         if flags < 0 {
-            return Err(BackendError::Internal("fcntl(F_GETFD) failed".into()));
+            return Err("fcntl(F_GETFD) failed");
         }
         if libc_fcntl(fd, F_SETFD, flags & !FD_CLOEXEC) < 0 {
-            return Err(BackendError::Internal("fcntl(F_SETFD) failed".into()));
+            return Err("fcntl(F_SETFD) failed");
         }
     }
     Ok(())

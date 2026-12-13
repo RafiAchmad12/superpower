@@ -2,15 +2,20 @@ use std::{
     collections::{HashMap, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     sync::Arc,
+    time::Duration,
 };
 
+use futures_util::stream::{self, StreamExt};
 use serde::Deserialize;
 use tokio::sync::Mutex;
-use zbus::{Connection, OwnedObjectPath, Proxy};
+use zbus::{Connection, OwnedObjectPath, Proxy, proxy::CacheProperties};
 
-use crate::backend::{
-    traits::{BackendError, BoxFuture, InputDriver, Rect, WindowInfo, WindowManager},
-    windows_kde::KWinWindowManager,
+use crate::{
+    backend::{
+        traits::{BackendError, BoxFuture, InputDriver, Rect, WindowInfo, WindowManager},
+        windows_kde::KWinWindowManager,
+    },
+    config::SafetyPolicy,
 };
 
 const GNOME_WINDOWS_DEST: &str = "org.gnome.Shell";
@@ -62,6 +67,23 @@ struct GnomeExtWindow {
     height: i32,
 }
 
+/// Builds a lightweight D-Bus `Proxy` with property caching disabled so AT-SPI2 walks
+/// avoid subscribing/unsubscribing hundreds of `PropertiesChanged` match rules.
+pub(crate) async fn uncached_proxy<'a>(
+    conn: &'a Connection,
+    dest: &'a str,
+    path: &'a str,
+    iface: &'a str,
+) -> zbus::Result<Proxy<'a>> {
+    zbus::proxy::Builder::new(conn)
+        .destination(dest)
+        .path(path)
+        .interface(iface)
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await
+}
+
 /// Manages desktop windows across KDE Plasma 6 (`org.kde.KWin`),
 /// GNOME (`org.gnome.Shell.Extensions.Windows`), and zero-setup AT-SPI2 fallback.
 pub struct UbuntuWindowManager {
@@ -69,18 +91,29 @@ pub struct UbuntuWindowManager {
     atspi_bus: Mutex<Option<Connection>>,
     window_refs: Mutex<HashMap<u64, WindowRef>>,
     input: Mutex<Option<Arc<dyn InputDriver>>>,
+    ignored_apps: Mutex<Vec<String>>,
+    atspi_timeout_ms: Mutex<u64>,
     kwin: KWinWindowManager,
 }
 
 impl UbuntuWindowManager {
     pub fn new() -> Self {
+        let defaults = SafetyPolicy::default();
         Self {
             session_bus: Mutex::new(None),
             atspi_bus: Mutex::new(None),
             window_refs: Mutex::new(HashMap::new()),
             input: Mutex::new(None),
+            ignored_apps: Mutex::new(defaults.ignored_window_apps),
+            atspi_timeout_ms: Mutex::new(defaults.atspi_timeout_ms),
             kwin: KWinWindowManager::new(),
         }
+    }
+
+    /// Updates dynamic window filtering & AT-SPI scan timeout from `SafetyPolicy`.
+    pub async fn apply_policy(&self, policy: &SafetyPolicy) {
+        *self.ignored_apps.lock().await = policy.ignored_window_apps.clone();
+        *self.atspi_timeout_ms.lock().await = policy.atspi_timeout_ms;
     }
 
     /// Attaches an `InputDriver` so `close_window` can fall back to `alt+F4` when
@@ -124,22 +157,24 @@ impl UbuntuWindowManager {
         Ok(conn)
     }
 
-    async fn list_via_kde_kwin(&self) -> Option<Vec<WindowInfo>> {
+    async fn list_via_kde_kwin(&self, ignored: &[String]) -> Option<Vec<WindowInfo>> {
         let conn = self.get_session_bus().await.ok()?;
         if !KWinWindowManager::is_available(&conn).await {
             return None;
         }
-        let windows = self.kwin.list_windows(&conn).await.ok()?;
-        let mut refs = self.window_refs.lock().await;
-        for w in &windows {
-            refs.insert(w.id, WindowRef::KdeKWin(w.id));
-        }
+        let raw_windows = self.kwin.list_windows(&conn).await.ok()?;
+        let windows = filter_window_noise(raw_windows, ignored);
+        let new_refs = windows
+            .iter()
+            .map(|w| (w.id, WindowRef::KdeKWin(w.id)))
+            .collect();
+        *self.window_refs.lock().await = new_refs;
         Some(windows)
     }
 
-    async fn list_via_gnome_extension(&self) -> Option<Vec<WindowInfo>> {
+    async fn list_via_gnome_extension(&self, ignored: &[String]) -> Option<Vec<WindowInfo>> {
         let conn = self.get_session_bus().await.ok()?;
-        let proxy = Proxy::new(
+        let proxy = uncached_proxy(
             &conn,
             GNOME_WINDOWS_DEST,
             GNOME_WINDOWS_PATH,
@@ -147,14 +182,16 @@ impl UbuntuWindowManager {
         )
         .await
         .ok()?;
-        let raw_json: String = proxy.call("List", &()).await.ok()?;
+        let raw_json: String =
+            tokio::time::timeout(Duration::from_millis(1000), proxy.call("List", &()))
+                .await
+                .ok()?
+                .ok()?;
         let items: Vec<GnomeExtWindow> = serde_json::from_str(&raw_json).ok()?;
 
-        let mut refs = self.window_refs.lock().await;
-        let mut windows = Vec::with_capacity(items.len());
-        for w in items {
-            refs.insert(w.id, WindowRef::GnomeShell(w.id));
-            windows.push(WindowInfo {
+        let raw_windows: Vec<WindowInfo> = items
+            .into_iter()
+            .map(|w| WindowInfo {
                 id: w.id,
                 title: w.title,
                 app_id: w.wm_class,
@@ -165,14 +202,23 @@ impl UbuntuWindowManager {
                     height: w.height.max(0) as u32,
                 },
                 is_focused: w.focus,
-            });
-        }
+            })
+            .collect();
+        let mut windows = filter_window_noise(raw_windows, ignored);
+        windows.sort_by_key(|w| (!w.is_focused, w.title.to_lowercase()));
+        let new_refs = windows
+            .iter()
+            .map(|w| (w.id, WindowRef::GnomeShell(w.id)))
+            .collect();
+        *self.window_refs.lock().await = new_refs;
         Some(windows)
     }
 
-    async fn list_via_atspi(&self) -> Result<Vec<WindowInfo>, BackendError> {
+    async fn list_via_atspi(&self, ignored: &[String]) -> Result<Vec<WindowInfo>, BackendError> {
+        let per_app_timeout =
+            Duration::from_millis((*self.atspi_timeout_ms.lock().await).clamp(300, 10_000));
         let conn = self.get_atspi_bus().await?;
-        let root = Proxy::new(
+        let root = uncached_proxy(
             &conn,
             ATSPI_REGISTRY_DEST,
             ATSPI_ROOT_PATH,
@@ -181,59 +227,79 @@ impl UbuntuWindowManager {
         .await
         .map_err(|e| BackendError::Unavailable(format!("AT-SPI root proxy: {e}")))?;
 
-        let apps: Vec<(String, OwnedObjectPath)> = root
-            .call("GetChildren", &())
-            .await
-            .map_err(|e| BackendError::Unavailable(format!("AT-SPI GetChildren: {e}")))?;
+        let apps: Vec<(String, OwnedObjectPath)> =
+            tokio::time::timeout(per_app_timeout, root.call("GetChildren", &()))
+                .await
+                .map_err(|_| BackendError::Unavailable("AT-SPI GetChildren timed out".into()))?
+                .map_err(|e| BackendError::Unavailable(format!("AT-SPI GetChildren: {e}")))?;
 
-        let mut windows = Vec::new();
-        let mut refs = self.window_refs.lock().await;
-
-        for (app_bus, app_path) in apps {
-            let scan_res = tokio::time::timeout(
-                std::time::Duration::from_millis(750),
-                scan_atspi_app_windows(&conn, &app_bus, app_path.as_str()),
-            )
+        // Scan AT-SPI applications concurrently without holding `window_refs` across awaits.
+        let batches = stream::iter(apps)
+            .map(|(app_bus, app_path)| {
+                let conn = conn.clone();
+                async move {
+                    match tokio::time::timeout(
+                        per_app_timeout,
+                        scan_atspi_app_windows(&conn, &app_bus, app_path.as_str()),
+                    )
+                    .await
+                    {
+                        Ok(found) => found,
+                        Err(_) => {
+                            tracing::debug!(app_bus, "AT-SPI window scan timed out for app");
+                            Vec::new()
+                        }
+                    }
+                }
+            })
+            .buffer_unordered(8)
+            .collect::<Vec<_>>()
             .await;
-            let Ok(app_windows) = scan_res else {
-                tracing::debug!(app_bus, "AT-SPI window scan timed out for app");
-                continue;
-            };
-            for (win_ref, info) in app_windows {
-                refs.insert(info.id, win_ref);
-                windows.push(info);
+
+        let mut new_refs = HashMap::new();
+        let mut raw_windows = Vec::new();
+        for batch in batches {
+            for (win_ref, info) in batch {
+                if !is_noise_window(&info, ignored) {
+                    new_refs.insert(info.id, win_ref);
+                    raw_windows.push(info);
+                }
             }
         }
 
+        // Replace `window_refs` atomically so closed windows do not accumulate indefinitely.
+        *self.window_refs.lock().await = new_refs;
+
         // Sort focused window first for consistent MRU-like ordering.
-        windows.sort_by_key(|w| (!w.is_focused, w.title.to_lowercase()));
-        Ok(windows)
+        raw_windows.sort_by_key(|w| (!w.is_focused, w.title.to_lowercase()));
+        Ok(raw_windows)
     }
 
-    /// Verifies that `window_id` holds focus, activating it and confirming focus changed.
-    pub async fn ensure_focused(&self, window_id: u64) -> Result<(), BackendError> {
+    /// Verifies that `window_id` holds focus, activating it and confirming focus changed,
+    /// returning the latest window snapshot so callers can reuse it for safety checks.
+    pub async fn ensure_focused(&self, window_id: u64) -> Result<Vec<WindowInfo>, BackendError> {
         let windows = self.list_windows().await?;
         let Some(target) = windows.iter().find(|w| w.id == window_id).cloned() else {
             return Err(BackendError::InvalidTarget(format!(
-                "window {window_id} not found"
+                "window {window_id} not found; call list_windows to refresh IDs"
             )));
         };
         if target.is_focused {
-            return Ok(());
+            return Ok(windows);
         }
 
         self.activate_window(window_id).await?;
-        for _ in 0..3 {
-            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_millis(80)).await;
             if let Ok(updated) = self.list_windows().await
                 && updated.iter().any(|w| w.id == window_id && w.is_focused)
             {
-                return Ok(());
+                return Ok(updated);
             }
         }
 
         Err(BackendError::Unavailable(format!(
-            "could not focus window {} ({:?}); on stock GNOME Wayland without Window Calls extension, click the window directly first",
+            "could not focus window {} ({:?}); on stock GNOME Wayland without Window Calls extension, click the window or its dock icon directly first",
             window_id, target.title
         )))
     }
@@ -255,13 +321,30 @@ impl UbuntuWindowManager {
 impl WindowManager for UbuntuWindowManager {
     fn list_windows(&self) -> BoxFuture<'_, Vec<WindowInfo>> {
         Box::pin(async move {
-            if let Some(kde_windows) = self.list_via_kde_kwin().await {
-                return Ok(kde_windows);
+            let ignored = self.ignored_apps.lock().await.clone();
+            let desktop = std::env::var("XDG_CURRENT_DESKTOP")
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+
+            // Probe only the compositor-native backend matching the active desktop first.
+            if desktop.contains("kde") || desktop.contains("plasma") {
+                if let Some(kde_windows) = self.list_via_kde_kwin(&ignored).await {
+                    return Ok(kde_windows);
+                }
+            } else if desktop.contains("gnome") {
+                if let Some(ext_windows) = self.list_via_gnome_extension(&ignored).await {
+                    return Ok(ext_windows);
+                }
+            } else {
+                if let Some(kde_windows) = self.list_via_kde_kwin(&ignored).await {
+                    return Ok(kde_windows);
+                }
+                if let Some(ext_windows) = self.list_via_gnome_extension(&ignored).await {
+                    return Ok(ext_windows);
+                }
             }
-            if let Some(ext_windows) = self.list_via_gnome_extension().await {
-                return Ok(ext_windows);
-            }
-            self.list_via_atspi().await
+
+            self.list_via_atspi(&ignored).await
         })
     }
 
@@ -413,7 +496,8 @@ impl WindowManager for UbuntuWindowManager {
                     Ok(())
                 }
                 WindowRef::Atspi { .. } => {
-                    self.activate_window(window_id).await?;
+                    // Verify focus actually shifted before sending alt+F4 so we never close the wrong window.
+                    let _ = self.ensure_focused(window_id).await?;
                     let driver = self.input.lock().await.clone().ok_or_else(|| {
                         BackendError::Unavailable(
                             "closing window requires active input session or GNOME Window Calls extension".into(),
@@ -431,20 +515,22 @@ async fn scan_atspi_app_windows(
     app_bus: &str,
     app_path: &str,
 ) -> Vec<(WindowRef, WindowInfo)> {
-    let Ok(app_proxy) = Proxy::new(conn, app_bus, app_path, ATSPI_ACCESSIBLE_IFACE).await else {
+    let Ok(app_proxy) = uncached_proxy(conn, app_bus, app_path, ATSPI_ACCESSIBLE_IFACE).await
+    else {
         return Vec::new();
     };
-    let app_name: String = app_proxy.get_property("Name").await.unwrap_or_default();
-    let Ok(children) = app_proxy
-        .call::<_, _, Vec<(String, OwnedObjectPath)>>("GetChildren", &())
-        .await
-    else {
+    let (app_name_res, children_res) = tokio::join!(
+        app_proxy.get_property::<String>("Name"),
+        app_proxy.call::<_, _, Vec<(String, OwnedObjectPath)>>("GetChildren", &())
+    );
+    let app_name = app_name_res.unwrap_or_default();
+    let Ok(children) = children_res else {
         return Vec::new();
     };
 
     let mut found = Vec::new();
     for (win_bus, win_path) in children {
-        let Ok(win_acc) = Proxy::new(
+        let Ok(win_acc) = uncached_proxy(
             conn,
             win_bus.as_str(),
             win_path.as_str(),
@@ -463,16 +549,20 @@ async fn scan_atspi_app_windows(
             continue;
         }
 
-        let title: String = win_acc.get_property("Name").await.unwrap_or_default();
-        let states: Vec<u32> = win_acc.call("GetState", &()).await.unwrap_or_default();
+        let (title_res, states_res) = tokio::join!(
+            win_acc.get_property::<String>("Name"),
+            win_acc.call::<_, _, Vec<u32>>("GetState", &())
+        );
+        let title = title_res.unwrap_or_default();
+        let states = states_res.unwrap_or_default();
         let is_showing = has_atspi_state(&states, ATSPI_STATE_SHOWING)
             || has_atspi_state(&states, ATSPI_STATE_VISIBLE);
-        if !is_showing && title.is_empty() {
+        if !is_showing {
             continue;
         }
         let is_focused = has_atspi_state(&states, ATSPI_STATE_ACTIVE);
 
-        let frame = if let Ok(comp) = Proxy::new(
+        let frame = if let Ok(comp) = uncached_proxy(
             conn,
             win_bus.as_str(),
             win_path.as_str(),
@@ -517,6 +607,30 @@ async fn scan_atspi_app_windows(
     found
 }
 
+/// Filters desktop shell overlays, DING desktop-icon pseudo-windows, empty-title frames,
+/// and zero-area windows so LLMs receive a clean list of real user windows.
+pub fn is_noise_window(win: &WindowInfo, ignored_apps: &[String]) -> bool {
+    let title = win.title.trim();
+    if title.is_empty() || title.starts_with("@!") || title.starts_with("Desktop Icons") {
+        return true;
+    }
+    if win.frame.width == 0 || win.frame.height == 0 {
+        return true;
+    }
+    let app_l = win.app_id.trim().to_ascii_lowercase();
+    ignored_apps.iter().any(|ign| {
+        let needle = ign.trim().to_ascii_lowercase();
+        !needle.is_empty() && app_l == needle
+    })
+}
+
+fn filter_window_noise(windows: Vec<WindowInfo>, ignored_apps: &[String]) -> Vec<WindowInfo> {
+    windows
+        .into_iter()
+        .filter(|w| !is_noise_window(w, ignored_apps))
+        .collect()
+}
+
 pub fn has_atspi_state(states: &[u32], state_id: usize) -> bool {
     let word = state_id / 32;
     let bit = state_id % 32;
@@ -557,5 +671,47 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(a, c);
         assert_ne!(a, 0);
+    }
+
+    #[test]
+    fn filters_desktop_shell_noise_windows() {
+        let ignored = SafetyPolicy::default().ignored_window_apps;
+        let real = WindowInfo {
+            id: 1,
+            title: "Google Chrome".into(),
+            app_id: "google-chrome".into(),
+            frame: Rect {
+                x: 0,
+                y: 0,
+                width: 1200,
+                height: 800,
+            },
+            is_focused: true,
+        };
+        let ding = WindowInfo {
+            id: 2,
+            title: "Desktop Icons 1".into(),
+            app_id: "gjs".into(),
+            ..real.clone()
+        };
+        let empty = WindowInfo {
+            id: 3,
+            title: "   ".into(),
+            ..real.clone()
+        };
+        let zero = WindowInfo {
+            id: 4,
+            frame: Rect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            },
+            ..real.clone()
+        };
+        assert!(!is_noise_window(&real, &ignored));
+        assert!(is_noise_window(&ding, &ignored));
+        assert!(is_noise_window(&empty, &ignored));
+        assert!(is_noise_window(&zero, &ignored));
     }
 }

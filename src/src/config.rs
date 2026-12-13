@@ -1,11 +1,11 @@
-#[cfg(test)]
-use std::os::unix::fs::PermissionsExt;
 use std::{
     fs::{self, OpenOptions},
     io::Write,
     os::unix::fs::OpenOptionsExt,
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
+#[cfg(test)]
+use std::{os::unix::fs::PermissionsExt, path::Path};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -16,8 +16,51 @@ const POLICY_FILE_NAME: &str = "policy.json";
 const LIVE_STATUS_FILE_NAME: &str = "live_status.json";
 const PAUSE_FILE_NAME: &str = "pause";
 
-/// Configurable safety guardrails and small-LLM harness defaults.
+/// Configurable human-like input timing parameters (in milliseconds / steps).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct InputTimingConfig {
+    /// Minimum interpolation steps for human-like cursor moves.
+    pub human_move_min_steps: u32,
+    /// Maximum interpolation steps for human-like cursor moves.
+    pub human_move_max_steps: u32,
+    /// Delay per cursor interpolation step in milliseconds.
+    pub human_step_ms: u64,
+    /// Button hold time in milliseconds during clicks.
+    pub click_hold_ms: u64,
+    /// Pause between multi-click presses in milliseconds.
+    pub click_gap_ms: u64,
+    /// Base keystroke interval in milliseconds when `human_like=true`.
+    pub type_key_ms: u64,
+    /// Maximum hold_keys duration in seconds.
+    pub max_hold_secs: u64,
+    /// EIS handshake and capability discovery timeout in milliseconds.
+    pub eis_timeout_ms: u64,
+    /// Poll interval in milliseconds when `verify_changed=true`.
+    pub verify_poll_ms: u64,
+    /// Maximum wait in milliseconds for `verify_changed=true`.
+    pub verify_timeout_ms: u64,
+}
+
+impl Default for InputTimingConfig {
+    fn default() -> Self {
+        Self {
+            human_move_min_steps: 4,
+            human_move_max_steps: 8,
+            human_step_ms: 12,
+            click_hold_ms: 18,
+            click_gap_ms: 25,
+            type_key_ms: 16,
+            max_hold_secs: 10,
+            eis_timeout_ms: 4_000,
+            verify_poll_ms: 45,
+            verify_timeout_ms: 450,
+        }
+    }
+}
+
+/// Configurable safety guardrails, timeouts, and universal-LLM harness defaults.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct SafetyPolicy {
     /// When true, blocks all mouse, keyboard, clipboard write, and window close/move actions.
@@ -28,18 +71,42 @@ pub struct SafetyPolicy {
     pub pause_on_human_override: bool,
     /// Case-insensitive substrings of sensitive apps/window titles to block interaction with.
     pub blocked_apps: Vec<String>,
-    /// Default pixel ruler & cursor crosshair overlay on screenshots (helps small LLMs).
+    /// Case-insensitive substrings identifying system authentication / credential dialogs.
+    pub sensitive_dialog_markers: Vec<String>,
+    /// Case-insensitive app IDs/titles treated as desktop shell noise and filtered from `list_windows`.
+    pub ignored_window_apps: Vec<String>,
+    /// Default pixel ruler & cursor crosshair overlay on screenshots (helps any vision LLM).
     pub default_ruler: bool,
     /// Default human-like smooth pointer movement & natural typing cadence.
     pub default_human_like: bool,
     /// Optional default max width in pixels for full screenshots (e.g. 1280 saves ~55% vision tokens).
     pub default_max_width: Option<u32>,
-    /// Show the floating "Agent is working with MCP" desktop status pill when serving.
+    /// Default JPEG encoding quality (1..=100).
+    pub jpeg_quality: u8,
+    /// Show the cross-distro D-Bus `StatusNotifierItem` panel indicator when serving.
     pub show_status_bar: bool,
+    /// Tesseract OCR language pack (overridden by `SUPERPOWER_OCR_LANG` env var).
+    pub ocr_lang: String,
+    /// Minimum OCR word confidence (0.0..=100.0).
+    pub ocr_min_confidence: f32,
+    /// Timeout in milliseconds for local OCR subprocess execution.
+    pub ocr_timeout_ms: u64,
+    /// Maximum AT-SPI2 nodes visited per `get_ui_tree` / `find_elements` walk.
+    pub atspi_max_nodes: usize,
+    /// Timeout in milliseconds for AT-SPI2 app/tree scans.
+    pub atspi_timeout_ms: u64,
+    /// Timeout in milliseconds for D-Bus / portal / clipboard operations.
+    pub dbus_timeout_ms: u64,
+    /// Human-like pointer, typing, and verification timing parameters.
+    pub input_timing: InputTimingConfig,
 }
 
 impl Default for SafetyPolicy {
     fn default() -> Self {
+        let ocr_lang = std::env::var("SUPERPOWER_OCR_LANG")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "eng".to_string());
         Self {
             read_only: false,
             block_password_fields: true,
@@ -48,11 +115,45 @@ impl Default for SafetyPolicy {
                 "1password".to_string(),
                 "bitwarden".to_string(),
                 "keepassxc".to_string(),
+                "proton-pass".to_string(),
+                "enpass".to_string(),
+                "seahorse".to_string(),
+                "kwalletmanager".to_string(),
+                "pinentry".to_string(),
+            ],
+            sensitive_dialog_markers: vec![
+                "authentication required".to_string(),
+                "polkit".to_string(),
+                "org.freedesktop.policykit".to_string(),
+                "unlock keyring".to_string(),
+                "unlock login keyring".to_string(),
+                "pinentry".to_string(),
+                "sudo password".to_string(),
+                "enter passphrase".to_string(),
+                "kwallet".to_string(),
+                "gnome-keyring".to_string(),
+            ],
+            ignored_window_apps: vec![
+                "gnome-shell".to_string(),
+                "gjs".to_string(),
+                "ibus-ui-gtk3".to_string(),
+                "xdg-desktop-portal".to_string(),
+                "xdg-desktop-portal-gnome".to_string(),
+                "xdg-desktop-portal-gtk".to_string(),
+                "xdg-desktop-portal-kde".to_string(),
             ],
             default_ruler: true,
             default_human_like: true,
             default_max_width: Some(1280),
+            jpeg_quality: 82,
             show_status_bar: true,
+            ocr_lang,
+            ocr_min_confidence: 20.0,
+            ocr_timeout_ms: 10_000,
+            atspi_max_nodes: 600,
+            atspi_timeout_ms: 2_000,
+            dbus_timeout_ms: 3_000,
+            input_timing: InputTimingConfig::default(),
         }
     }
 }
@@ -66,10 +167,11 @@ pub struct PersistedState {
     pub active_backend: Option<String>,
 }
 
-/// Resolved filesystem paths for configuration and state.
+/// Resolved filesystem paths for configuration, persistent state, and ephemeral runtime files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppPaths {
     pub config_dir: PathBuf,
+    pub runtime_dir: PathBuf,
     pub state_file: PathBuf,
     pub policy_file: PathBuf,
     pub status_file: PathBuf,
@@ -77,29 +179,48 @@ pub struct AppPaths {
 }
 
 impl AppPaths {
-    /// Resolves config paths from `XDG_CONFIG_HOME` or `$HOME/.config`.
+    /// Resolves config paths from `SUPERPOWER_CONFIG_DIR` / `XDG_CONFIG_HOME` / `$HOME/.config`,
+    /// and ephemeral runtime paths from `XDG_RUNTIME_DIR` (falling back to `config_dir`).
     pub fn resolve() -> Result<Self> {
-        let base = if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-            && !xdg.is_empty()
+        let config_dir = if let Ok(explicit) = std::env::var("SUPERPOWER_CONFIG_DIR")
+            && !explicit.trim().is_empty()
         {
-            PathBuf::from(xdg)
+            PathBuf::from(explicit)
+        } else if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+            && !xdg.trim().is_empty()
+        {
+            PathBuf::from(xdg).join(APP_DIR_NAME)
         } else {
             let home = std::env::var("HOME").context("HOME environment variable is not set")?;
-            PathBuf::from(home).join(".config")
+            PathBuf::from(home).join(".config").join(APP_DIR_NAME)
         };
 
-        Ok(Self::from_base_dir(&base))
+        let runtime_dir = if let Ok(xdg_rt) = std::env::var("XDG_RUNTIME_DIR")
+            && !xdg_rt.trim().is_empty()
+        {
+            PathBuf::from(xdg_rt).join(APP_DIR_NAME)
+        } else {
+            config_dir.clone()
+        };
+
+        Ok(Self::from_dirs(config_dir, runtime_dir))
     }
 
-    /// Builds paths rooted under the given config base directory.
+    /// Builds paths rooted under the given config base directory (keeps runtime files colocated for tests).
+    #[cfg(test)]
     pub fn from_base_dir(base_dir: &Path) -> Self {
         let config_dir = base_dir.join(APP_DIR_NAME);
+        Self::from_dirs(config_dir.clone(), config_dir)
+    }
+
+    fn from_dirs(config_dir: PathBuf, runtime_dir: PathBuf) -> Self {
         let state_file = config_dir.join(STATE_FILE_NAME);
         let policy_file = config_dir.join(POLICY_FILE_NAME);
-        let status_file = config_dir.join(LIVE_STATUS_FILE_NAME);
-        let pause_file = config_dir.join(PAUSE_FILE_NAME);
+        let status_file = runtime_dir.join(LIVE_STATUS_FILE_NAME);
+        let pause_file = runtime_dir.join(PAUSE_FILE_NAME);
         Self {
             config_dir,
+            runtime_dir,
             state_file,
             policy_file,
             status_file,
@@ -142,7 +263,9 @@ impl AppPaths {
         fs::create_dir_all(&self.config_dir)
             .with_context(|| format!("creating {}", self.config_dir.display()))?;
 
-        let tmp_path = self.config_dir.join(".state.json.tmp");
+        let tmp_path = self
+            .config_dir
+            .join(format!(".state.json.{}.tmp", std::process::id()));
         let _ = fs::remove_file(&tmp_path);
         let payload = serde_json::to_vec_pretty(state)?;
 

@@ -1736,7 +1736,6 @@ dependencies = [
  "ashpd",
  "base64 0.22.1",
  "clap",
- "enumflags2",
  "futures-util",
  "image",
  "kbvm",

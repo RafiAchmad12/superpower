@@ -33,25 +33,31 @@ struct Cli {
 enum Commands {
     /// Run the MCP server over stdio (default).
     Serve {
-        /// Tool profile: `full` (all 29 tools) or `compact` (11 core low-token tools for small LLMs).
+        /// Tool profile: `full` (all 29 tools) or `compact` (core low-token tools for small/local LLMs).
         #[arg(long, value_enum, default_value_t = ServerProfile::Full)]
         profile: ServerProfile,
-        /// Disable launching the floating "Agent is working with MCP" desktop status pill.
+        /// Disable launching the cross-distro D-Bus StatusNotifierItem panel indicator.
         #[arg(long)]
         no_status_bar: bool,
     },
-    /// Launch the floating "Agent is working with MCP" GTK4 status pill.
+    /// Launch the cross-distro D-Bus StatusNotifierItem panel indicator standalone.
     StatusBar,
-    /// Check Ubuntu Wayland, portal, PipeWire, and AT-SPI2 readiness.
+    /// Check Linux Wayland, portal, PipeWire, OCR, and AT-SPI2 readiness.
     Doctor,
     /// Run 1-time interactive setup (portal consent + MCP client registration).
     Setup {
         /// Skip portal authorization prompt and only register MCP client config.
         #[arg(long)]
         config_only: bool,
-        /// Also register with Claude Code (~/.claude.json) and Codex (~/.codex/config.toml).
+        /// Register with all supported MCP clients (Antigravity, Claude Code, Codex, Cursor, Claude Desktop).
         #[arg(long)]
         all_clients: bool,
+        /// Register a custom MCP JSON config file path directly.
+        #[arg(long)]
+        config_path: Option<std::path::PathBuf>,
+        /// Profile written into client args (`full` or `compact`).
+        #[arg(long, value_enum, default_value_t = ServerProfile::Full)]
+        profile: ServerProfile,
     },
 }
 
@@ -68,12 +74,14 @@ async fn main() -> Result<()> {
             profile,
             no_status_bar,
         } => run_serve(paths, profile, no_status_bar).await,
-        Commands::StatusBar => run_status_bar(&paths),
+        Commands::StatusBar => run_status_bar(&paths).await,
         Commands::Doctor => run_doctor(&paths),
         Commands::Setup {
             config_only,
             all_clients,
-        } => run_setup(&paths, config_only, all_clients).await,
+            config_path,
+            profile,
+        } => run_setup(&paths, config_only, all_clients, config_path, profile).await,
     }
 }
 
@@ -101,6 +109,7 @@ async fn run_serve(paths: AppPaths, profile: ServerProfile, no_status_bar: bool)
 fn run_doctor(paths: &AppPaths) -> Result<()> {
     println!("superpower-mcp v{} diagnostics", env!("CARGO_PKG_VERSION"));
     println!("  config_dir: {}", paths.config_dir.display());
+    println!("  runtime_dir: {}", paths.runtime_dir.display());
     println!("  policy_file: {}", paths.policy_file.display());
     println!("  XDG_SESSION_TYPE: {}", env_or_missing("XDG_SESSION_TYPE"));
     println!(
@@ -123,7 +132,7 @@ fn run_doctor(paths: &AppPaths) -> Result<()> {
         if state.restore_token.is_some() {
             "present"
         } else {
-            "not set (run `superpower-mcp setup` on Ubuntu GNOME)"
+            "not set (run `superpower-mcp setup` inside your Wayland session)"
         }
     );
 
@@ -149,7 +158,6 @@ fn run_doctor(paths: &AppPaths) -> Result<()> {
         "tesseract",
         "wl-copy",
         "wl-paste",
-        "ydotool",
         "gio",
     ] {
         let present = command_exists(bin);
@@ -213,11 +221,15 @@ fn env_or_missing(name: &str) -> String {
 }
 
 fn command_exists(bin: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };
     std::env::split_paths(&path_var).any(|dir| {
         let candidate = dir.join(bin);
         candidate.is_file()
+            && std::fs::metadata(&candidate)
+                .map(|m| m.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
     })
 }

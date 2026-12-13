@@ -1,13 +1,17 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 
 use tokio::process::Command;
 
 use crate::backend::traits::{AppInfo, BackendError};
+
+const APP_CACHE_TTL: Duration = Duration::from_secs(5);
 
 /// Parsed XDG `.desktop` application entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,8 +31,18 @@ impl From<&DesktopApp> for AppInfo {
     }
 }
 
-/// Scans standard XDG application directories for visible desktop apps.
+/// Scans standard XDG application directories for visible desktop apps (cached briefly for speed).
 pub fn scan_applications() -> Vec<DesktopApp> {
+    type AppCache = Mutex<Option<(Instant, Vec<DesktopApp>)>>;
+    static CACHE: OnceLock<AppCache> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = lock.lock()
+        && let Some((ts, cached)) = guard.as_ref()
+        && ts.elapsed() < APP_CACHE_TTL
+    {
+        return cached.clone();
+    }
+
     let dirs = application_dirs();
     // Iterate lowest-precedence -> highest-precedence so user overrides system entries.
     let mut by_id: BTreeMap<String, Option<DesktopApp>> = BTreeMap::new();
@@ -60,6 +74,9 @@ pub fn scan_applications() -> Vec<DesktopApp> {
 
     let mut apps: Vec<DesktopApp> = by_id.into_values().flatten().collect();
     apps.sort_by_key(|a| a.name.to_lowercase());
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((Instant::now(), apps.clone()));
+    }
     apps
 }
 
@@ -141,13 +158,18 @@ pub async fn launch_application(app: &DesktopApp) -> Result<(), BackendError> {
         )));
     };
 
-    Command::new(program)
+    let mut child = Command::new(program)
         .args(&argv[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| BackendError::Unavailable(format!("launching {}: {e}", app.id)))?;
+
+    // Reap launched process asynchronously to prevent zombie accumulation.
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
 
     Ok(())
 }
@@ -208,31 +230,49 @@ async fn command_succeeds(bin: &str, args: &[String]) -> bool {
 
     match tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await {
         Ok(Ok(status)) => status.success(),
-        // If xdg-open stays attached to the opened viewer, spawning it already succeeded.
-        Err(_) => true,
+        // If xdg-open stays attached to the opened viewer, reap it in the background.
+        Err(_) => {
+            tokio::spawn(async move {
+                let _ = child.wait().await;
+            });
+            true
+        }
         Ok(Err(_)) => false,
     }
 }
 
 fn application_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_unique = |p: PathBuf| {
+        if seen.insert(p.clone()) {
+            dirs.push(p);
+        }
+    };
+
+    if let Ok(data_home) = std::env::var("XDG_DATA_HOME")
+        && !data_home.trim().is_empty()
+    {
+        push_unique(PathBuf::from(data_home).join("applications"));
+    } else if let Ok(home) = std::env::var("HOME") {
+        push_unique(PathBuf::from(&home).join(".local/share/applications"));
+    }
+
     if let Ok(home) = std::env::var("HOME") {
-        let h = PathBuf::from(&home);
-        dirs.push(h.join(".local/share/applications"));
-        dirs.push(h.join(".local/share/flatpak/exports/share/applications"));
+        push_unique(PathBuf::from(home).join(".local/share/flatpak/exports/share/applications"));
     }
 
     if let Ok(data_dirs) = std::env::var("XDG_DATA_DIRS") {
         for base in data_dirs.split(':').filter(|s| !s.is_empty()) {
-            dirs.push(PathBuf::from(base).join("applications"));
+            push_unique(PathBuf::from(base).join("applications"));
         }
     } else {
-        dirs.push(PathBuf::from("/usr/local/share/applications"));
-        dirs.push(PathBuf::from("/usr/share/applications"));
+        push_unique(PathBuf::from("/usr/local/share/applications"));
+        push_unique(PathBuf::from("/usr/share/applications"));
     }
 
-    dirs.push(PathBuf::from("/var/lib/flatpak/exports/share/applications"));
-    dirs.push(PathBuf::from("/var/lib/snapd/desktop/applications"));
+    push_unique(PathBuf::from("/var/lib/flatpak/exports/share/applications"));
+    push_unique(PathBuf::from("/var/lib/snapd/desktop/applications"));
     dirs
 }
 

@@ -1,14 +1,22 @@
-use std::{collections::HashMap, fmt::Write as _, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    fmt::Write as _,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use zbus::{Connection, OwnedObjectPath, Proxy};
 
 use crate::backend::{
-    traits::{BackendError, Rect},
+    traits::{BackendError, Rect, WindowInfo},
     windows_gnome::{
         ATSPI_STATE_ACTIVE, ATSPI_STATE_EDITABLE, ATSPI_STATE_ENABLED, ATSPI_STATE_FOCUSED,
-        ATSPI_STATE_SHOWING, ATSPI_STATE_VISIBLE, has_atspi_state,
+        ATSPI_STATE_SHOWING, ATSPI_STATE_VISIBLE, has_atspi_state, uncached_proxy,
     },
 };
 
@@ -21,7 +29,7 @@ const ATSPI_ACTION_IFACE: &str = "org.a11y.atspi.Action";
 const ATSPI_COORD_SCREEN: u32 = 0;
 
 const DEFAULT_MAX_DEPTH: usize = 8;
-const MAX_NODES_PER_WALK: usize = 400;
+const MAX_CACHED_ELEMENTS: usize = 2_000;
 
 /// Interactive or labeled UI element discovered via AT-SPI2.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,11 +59,13 @@ impl UiElement {
     }
 }
 
-/// Async AT-SPI2 tree walker with an ephemeral `@eN` reference cache.
+/// Async AT-SPI2 tree walker with a monotonic bounded `@eN` reference cache so prior
+/// element handles never silently renumber onto unrelated widgets after subsequent scans.
 pub struct AtspiInspector {
     bus: Mutex<Option<Connection>>,
     cache: Arc<Mutex<HashMap<String, UiElement>>>,
-    ordered_ids: Arc<Mutex<Vec<String>>>,
+    cache_order: Arc<Mutex<VecDeque<String>>>,
+    next_element_id: AtomicUsize,
 }
 
 impl AtspiInspector {
@@ -63,7 +73,8 @@ impl AtspiInspector {
         Self {
             bus: Mutex::new(None),
             cache: Arc::new(Mutex::new(HashMap::new())),
-            ordered_ids: Arc::new(Mutex::new(Vec::new())),
+            cache_order: Arc::new(Mutex::new(VecDeque::new())),
+            next_element_id: AtomicUsize::new(1),
         }
     }
 
@@ -91,15 +102,23 @@ impl AtspiInspector {
         Ok(conn)
     }
 
-    /// Walks the accessibility tree for a specific window (or the active focused window).
-    pub async fn inspect_tree(
+    /// Walks the accessibility tree with configurable budgets and optional cross-DE `window_hint`
+    /// (so KDE KWin and GNOME Window Calls window IDs resolve cleanly to their AT-SPI2 tree).
+    pub async fn inspect_tree_with_options(
         &self,
         window_id: Option<u64>,
+        window_hint: Option<&WindowInfo>,
         max_depth: Option<usize>,
         interactive_only: bool,
+        max_nodes: usize,
+        timeout_ms: u64,
     ) -> Result<Vec<UiElement>, BackendError> {
+        let walk_timeout = Duration::from_millis(timeout_ms.clamp(300, 15_000));
+        let per_app_timeout = Duration::from_millis((timeout_ms / 2).clamp(300, 2_000));
+        let node_cap = max_nodes.clamp(50, 5_000);
+
         let conn = self.get_bus().await?;
-        let root = Proxy::new(
+        let root = uncached_proxy(
             &conn,
             ATSPI_REGISTRY_DEST,
             ATSPI_ROOT_PATH,
@@ -108,68 +127,100 @@ impl AtspiInspector {
         .await
         .map_err(|e| BackendError::Unavailable(format!("AT-SPI root proxy: {e}")))?;
 
-        let apps: Vec<(String, OwnedObjectPath)> = root
-            .call("GetChildren", &())
-            .await
-            .map_err(|e| BackendError::Unavailable(format!("AT-SPI GetChildren: {e}")))?;
+        let apps: Vec<(String, OwnedObjectPath)> =
+            tokio::time::timeout(walk_timeout, root.call("GetChildren", &()))
+                .await
+                .map_err(|_| BackendError::Unavailable("AT-SPI GetChildren timed out".into()))?
+                .map_err(|e| BackendError::Unavailable(format!("AT-SPI GetChildren: {e}")))?;
 
         let depth_limit = max_depth.unwrap_or(DEFAULT_MAX_DEPTH).clamp(1, 20);
         let mut target_windows: Vec<(u64, String, String)> = Vec::new();
+        let hint_title = window_hint.map(|h| h.title.trim().to_ascii_lowercase());
+        let hint_app = window_hint.map(|h| h.app_id.trim().to_ascii_lowercase());
 
         for (app_bus, app_path) in apps {
-            let Ok(app_proxy) = Proxy::new(
-                &conn,
-                app_bus.as_str(),
-                app_path.as_str(),
-                ATSPI_ACCESSIBLE_IFACE,
-            )
-            .await
-            else {
-                continue;
-            };
-            let Ok(children) = app_proxy
-                .call::<_, _, Vec<(String, OwnedObjectPath)>>("GetChildren", &())
-                .await
-            else {
-                continue;
-            };
-
-            for (win_bus, win_path) in children {
-                let win_id =
-                    crate::backend::windows_gnome::stable_window_id(&win_bus, win_path.as_str());
-                if let Some(requested) = window_id
-                    && win_id != requested
-                {
-                    continue;
-                }
-
-                let Ok(win_acc) = Proxy::new(
+            let scan_res = tokio::time::timeout(per_app_timeout, async {
+                let Ok(app_proxy) = uncached_proxy(
                     &conn,
-                    win_bus.as_str(),
-                    win_path.as_str(),
+                    app_bus.as_str(),
+                    app_path.as_str(),
                     ATSPI_ACCESSIBLE_IFACE,
                 )
                 .await
                 else {
-                    continue;
+                    return Vec::new();
                 };
-                let states: Vec<u32> = win_acc.call("GetState", &()).await.unwrap_or_default();
-                let is_active = has_atspi_state(&states, ATSPI_STATE_ACTIVE);
-                let is_showing = has_atspi_state(&states, ATSPI_STATE_SHOWING)
-                    || has_atspi_state(&states, ATSPI_STATE_VISIBLE);
+                let (app_name_res, children_res) = tokio::join!(
+                    app_proxy.get_property::<String>("Name"),
+                    app_proxy.call::<_, _, Vec<(String, OwnedObjectPath)>>("GetChildren", &())
+                );
+                let app_name_l = app_name_res.unwrap_or_default().to_ascii_lowercase();
+                let Ok(children) = children_res else {
+                    return Vec::new();
+                };
 
-                if window_id.is_none() && !is_active {
-                    continue;
+                let mut matched = Vec::new();
+                for (win_bus, win_path) in children {
+                    let atspi_win_id = crate::backend::windows_gnome::stable_window_id(
+                        &win_bus,
+                        win_path.as_str(),
+                    );
+                    let direct_match = window_id == Some(atspi_win_id);
+
+                    let Ok(win_acc) = uncached_proxy(
+                        &conn,
+                        win_bus.as_str(),
+                        win_path.as_str(),
+                        ATSPI_ACCESSIBLE_IFACE,
+                    )
+                    .await
+                    else {
+                        continue;
+                    };
+                    let (title_res, states_res) = tokio::join!(
+                        win_acc.get_property::<String>("Name"),
+                        win_acc.call::<_, _, Vec<u32>>("GetState", &())
+                    );
+                    let win_title_l = title_res.unwrap_or_default().trim().to_ascii_lowercase();
+                    let states = states_res.unwrap_or_default();
+                    let is_active = has_atspi_state(&states, ATSPI_STATE_ACTIVE);
+                    let is_showing = has_atspi_state(&states, ATSPI_STATE_SHOWING)
+                        || has_atspi_state(&states, ATSPI_STATE_VISIBLE);
+
+                    let hint_match = if let Some(ht) = hint_title.as_deref()
+                        && !ht.is_empty()
+                    {
+                        win_title_l == ht
+                            || (!win_title_l.is_empty()
+                                && (win_title_l.contains(ht) || ht.contains(&win_title_l)))
+                            || (is_active
+                                && hint_app
+                                    .as_deref()
+                                    .is_some_and(|ha| !ha.is_empty() && app_name_l.contains(ha)))
+                    } else {
+                        false
+                    };
+
+                    if let Some(requested) = window_id {
+                        if direct_match || hint_match {
+                            matched.push((requested, win_bus, win_path.to_string()));
+                        }
+                    } else if is_active && is_showing {
+                        matched.push((atspi_win_id, win_bus, win_path.to_string()));
+                    }
                 }
-                if is_showing || window_id.is_some() {
-                    target_windows.push((win_id, win_bus, win_path.to_string()));
-                }
+                matched
+            })
+            .await;
+
+            if let Ok(found) = scan_res {
+                target_windows.extend(found);
             }
         }
 
         if target_windows.is_empty() && window_id.is_some() {
             return Err(BackendError::InvalidTarget(format!(
-                "window {} not found on AT-SPI bus",
+                "window {} not found on AT-SPI bus; call list_windows to refresh IDs or use find_text / screenshot for custom-canvas apps",
                 window_id.unwrap_or_default()
             )));
         }
@@ -179,7 +230,7 @@ impl AtspiInspector {
 
         for (win_id, bus, path) in target_windows {
             let _ = tokio::time::timeout(
-                std::time::Duration::from_millis(1500),
+                walk_timeout,
                 walk_node(
                     &conn,
                     win_id,
@@ -188,36 +239,52 @@ impl AtspiInspector {
                     0,
                     depth_limit,
                     interactive_only,
+                    node_cap,
                     &mut visited,
                     &mut collected,
                 ),
             )
             .await;
-            if visited >= MAX_NODES_PER_WALK {
+            if visited >= node_cap {
                 break;
             }
         }
 
+        // Assign monotonic session-wide `@eN` IDs so previously returned handles never collide.
+        for el in &mut collected {
+            let seq = self.next_element_id.fetch_add(1, Ordering::Relaxed);
+            el.id = format!("@e{seq}");
+            el.som_index = seq;
+        }
+
         let mut cache = self.cache.lock().await;
-        let mut order = self.ordered_ids.lock().await;
-        cache.clear();
-        order.clear();
+        let mut order = self.cache_order.lock().await;
         for el in &collected {
             cache.insert(el.id.clone(), el.clone());
-            order.push(el.id.clone());
+            order.push_back(el.id.clone());
+            while order.len() > MAX_CACHED_ELEMENTS {
+                if let Some(oldest) = order.pop_front() {
+                    cache.remove(&oldest);
+                }
+            }
         }
 
         Ok(collected)
     }
 
-    /// Searches cached (or freshly inspected) elements by case-insensitive query and optional role.
+    /// Searches freshly inspected elements by case-insensitive query and optional role.
     pub async fn find_elements(
         &self,
         query: &str,
         role: Option<&str>,
         window_id: Option<u64>,
+        window_hint: Option<&WindowInfo>,
+        max_nodes: usize,
+        timeout_ms: u64,
     ) -> Result<Vec<UiElement>, BackendError> {
-        let elements = self.inspect_tree(window_id, None, true).await?;
+        let elements = self
+            .inspect_tree_with_options(window_id, window_hint, None, true, max_nodes, timeout_ms)
+            .await?;
         Ok(filter_elements(&elements, query, role))
     }
 
@@ -226,10 +293,10 @@ impl AtspiInspector {
         self.cache.lock().await.get(&normalized).cloned()
     }
 
-    /// Invokes AT-SPI `Action::DoAction(0)` on an element when supported.
+    /// Invokes AT-SPI `Action::DoAction(0)` on an element when supported (bounded by timeout).
     pub async fn try_do_default_action(&self, el: &UiElement) -> Result<bool, BackendError> {
         let conn = self.get_bus().await?;
-        let action = Proxy::new(
+        let action = uncached_proxy(
             &conn,
             el.bus_name.as_str(),
             el.object_path.as_str(),
@@ -238,11 +305,23 @@ impl AtspiInspector {
         .await
         .map_err(|e| BackendError::Unavailable(format!("AT-SPI Action proxy: {e}")))?;
 
-        let n_actions: i32 = action.get_property("NActions").await.unwrap_or(0);
+        let n_actions: i32 =
+            tokio::time::timeout(Duration::from_millis(800), action.get_property("NActions"))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or(0);
         if n_actions <= 0 {
             return Ok(false);
         }
-        let ok: bool = action.call("DoAction", &(0i32,)).await.unwrap_or(false);
+        let ok: bool = tokio::time::timeout(
+            Duration::from_millis(1200),
+            action.call("DoAction", &(0i32,)),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(false);
         Ok(ok)
     }
 }
@@ -256,16 +335,18 @@ fn walk_node<'a>(
     depth: usize,
     max_depth: usize,
     interactive_only: bool,
+    max_nodes: usize,
     visited: &'a mut usize,
     out: &'a mut Vec<UiElement>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
     Box::pin(async move {
-        if depth > max_depth || *visited >= MAX_NODES_PER_WALK {
+        if depth > max_depth || *visited >= max_nodes {
             return;
         }
         *visited += 1;
 
-        let Ok(acc) = Proxy::new(conn, bus_name, object_path, ATSPI_ACCESSIBLE_IFACE).await else {
+        let Ok(acc) = uncached_proxy(conn, bus_name, object_path, ATSPI_ACCESSIBLE_IFACE).await
+        else {
             return;
         };
 
@@ -276,11 +357,12 @@ fn walk_node<'a>(
             return;
         }
 
-        let role: String = acc
-            .call("GetRoleName", &())
-            .await
-            .unwrap_or_else(|_| "unknown".to_string());
-        let name: String = acc.get_property("Name").await.unwrap_or_default();
+        let (role_res, name_res) = tokio::join!(
+            acc.call::<_, _, String>("GetRoleName", &()),
+            acc.get_property::<String>("Name")
+        );
+        let role = role_res.unwrap_or_else(|_| "unknown".to_string());
+        let name = name_res.unwrap_or_default();
 
         // Pre-filter before issuing an extra D-Bus `GetExtents` call on non-interactive containers.
         let might_keep = if interactive_only {
@@ -290,7 +372,8 @@ fn walk_node<'a>(
         };
 
         if might_keep
-            && let Ok(comp) = Proxy::new(conn, bus_name, object_path, ATSPI_COMPONENT_IFACE).await
+            && let Ok(comp) =
+                uncached_proxy(conn, bus_name, object_path, ATSPI_COMPONENT_IFACE).await
         {
             let (x, y, w, h): (i32, i32, i32, i32) = comp
                 .call("GetExtents", &(ATSPI_COORD_SCREEN,))
@@ -303,11 +386,10 @@ fn walk_node<'a>(
                 height: h.max(0) as u32,
             };
             if should_keep_element(&role, &name, bounds, interactive_only) {
-                let idx = out.len() + 1;
                 let role_lower = role.to_ascii_lowercase();
                 out.push(UiElement {
-                    id: format!("@e{idx}"),
-                    som_index: idx,
+                    id: String::new(),
+                    som_index: 0,
                     window_id,
                     role: role.clone(),
                     name: name.trim().to_string(),
@@ -322,7 +404,7 @@ fn walk_node<'a>(
             }
         }
 
-        if depth == max_depth || *visited >= MAX_NODES_PER_WALK {
+        if depth == max_depth || *visited >= max_nodes {
             return;
         }
 
@@ -331,7 +413,7 @@ fn walk_node<'a>(
             .await
         {
             for (child_bus, child_path) in children {
-                if *visited >= MAX_NODES_PER_WALK {
+                if *visited >= max_nodes {
                     break;
                 }
                 walk_node(
@@ -342,6 +424,7 @@ fn walk_node<'a>(
                     depth + 1,
                     max_depth,
                     interactive_only,
+                    max_nodes,
                     visited,
                     out,
                 )

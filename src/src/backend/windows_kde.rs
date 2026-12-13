@@ -169,16 +169,17 @@ impl KWinWindowManager {
             }
         }
 
-        let payload = tokio::time::timeout(Duration::from_secs(2), rx)
-            .await
+        let wait_res = tokio::time::timeout(Duration::from_secs(2), rx).await;
+        // Always unload the temporary KWin script even if waiting timed out.
+        let _ = scripting
+            .call::<_, _, bool>("unloadScript", &(plugin_name,))
+            .await;
+
+        let payload = wait_res
             .map_err(|_| {
                 BackendError::Internal("timed out waiting for KWin script callback".into())
             })?
             .map_err(|_| BackendError::Internal("KWin script callback channel closed".into()))?;
-
-        let _ = scripting
-            .call::<_, _, bool>("unloadScript", &(plugin_name,))
-            .await;
         Ok(payload)
     }
 
@@ -187,11 +188,14 @@ impl KWinWindowManager {
 const out = [];
 const active = workspace.activeWindow;
 for (const w of workspace.windowList()) {
-    if (!w || w.specialWindow) continue;
+    if (!w || w.specialWindow || w.desktopWindow || w.dock || w.skipTaskbar) continue;
     const g = w.frameGeometry;
+    if (!g || g.width <= 0 || g.height <= 0) continue;
+    const title = w.caption || "";
+    if (!title.trim()) continue;
     out.push({
         internalId: String(w.internalId),
-        title: w.caption || "",
+        title: title,
         appId: w.resourceClass || w.desktopFileName || "",
         x: Math.round(g.x),
         y: Math.round(g.y),

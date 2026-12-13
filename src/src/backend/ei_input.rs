@@ -16,9 +16,12 @@ use reis::{
 };
 use tokio::sync::{Mutex, Notify};
 
-use crate::backend::{
-    keymap::{EVDEV_LEFTSHIFT, EVDEV_RIGHTALT, KeyMapLookup, modifier_to_evdev},
-    traits::{BackendError, BoxFuture, CoordMapper, InputDriver, KeyModifier, MouseButton},
+use crate::{
+    backend::{
+        keymap::{EVDEV_LEFTSHIFT, EVDEV_RIGHTALT, KeyMapLookup, modifier_to_evdev},
+        traits::{BackendError, BoxFuture, CoordMapper, InputDriver, KeyModifier, MouseButton},
+    },
+    config::InputTimingConfig,
 };
 
 struct EiDevices {
@@ -65,13 +68,23 @@ impl EiDevices {
 pub struct EiInputDriver {
     state: Arc<Mutex<EiDevices>>,
     sequence: AtomicU64,
-    cursor_x: Mutex<f64>,
-    cursor_y: Mutex<f64>,
+    cursor_pos: Mutex<Option<(f64, f64)>>,
+    timing: InputTimingConfig,
+    shutdown: Arc<Notify>,
+}
+
+impl Drop for EiInputDriver {
+    fn drop(&mut self) {
+        self.shutdown.notify_waiters();
+    }
 }
 
 impl EiInputDriver {
     /// Connects to an EIS Unix socket FD from `RemoteDesktop::connect_to_eis()`.
-    pub async fn connect(eis_fd: std::os::fd::OwnedFd) -> Result<Self, BackendError> {
+    pub async fn connect(
+        eis_fd: std::os::fd::OwnedFd,
+        timing: InputTimingConfig,
+    ) -> Result<Self, BackendError> {
         let stream = UnixStream::from(eis_fd);
         stream
             .set_nonblocking(true)
@@ -82,11 +95,13 @@ impl EiInputDriver {
 
         let state = Arc::new(Mutex::new(EiDevices::default()));
         let ready_notify = Arc::new(Notify::new());
+        let shutdown = Arc::new(Notify::new());
         let (handshake_tx, handshake_rx) =
             tokio::sync::oneshot::channel::<Result<(), BackendError>>();
 
         let bg_state = Arc::clone(&state);
         let bg_notify = Arc::clone(&ready_notify);
+        let bg_shutdown = Arc::clone(&shutdown);
 
         // `EiConvertEventStream` is `!Send`; run handshake + stream on a dedicated single-thread runtime.
         std::thread::Builder::new()
@@ -118,7 +133,14 @@ impl EiInputDriver {
                     bg_state.lock().await.connection = Some(connection);
                     let _ = handshake_tx.send(Ok(()));
 
-                    while let Some(item) = events.next().await {
+                    loop {
+                        let item = tokio::select! {
+                            () = bg_shutdown.notified() => break,
+                            ev = events.next() => match ev {
+                                Some(item) => item,
+                                None => break,
+                            }
+                        };
                         match item {
                             Ok(EiEvent::SeatAdded(evt)) => {
                                 evt.seat.bind_capabilities(
@@ -136,13 +158,28 @@ impl EiInputDriver {
                             Ok(EiEvent::DeviceAdded(evt)) => {
                                 let mut guard = bg_state.lock().await;
                                 if let Some(pa) = evt.device.interface::<ei::PointerAbsolute>() {
-                                    if let Some(region) = evt.device.regions().first() {
+                                    let regions = evt.device.regions();
+                                    if !regions.is_empty() {
+                                        let mut min_x = i64::MAX;
+                                        let mut min_y = i64::MAX;
+                                        let mut max_x = i64::MIN;
+                                        let mut max_y = i64::MIN;
+                                        for r in regions {
+                                            let rx = i64::from(r.x as i32);
+                                            let ry = i64::from(r.y as i32);
+                                            min_x = min_x.min(rx);
+                                            min_y = min_y.min(ry);
+                                            max_x = max_x.max(rx + i64::from(r.width));
+                                            max_y = max_y.max(ry + i64::from(r.height));
+                                        }
+                                        let union_w = (max_x - min_x).max(0) as u32;
+                                        let union_h = (max_y - min_y).max(0) as u32;
                                         guard.logical_bounds =
                                             Some(CoordMapper::from_logical_bounds(
-                                                region.x as i32,
-                                                region.y as i32,
-                                                region.width,
-                                                region.height,
+                                                min_x as i32,
+                                                min_y as i32,
+                                                union_w,
+                                                union_h,
                                             ));
                                     }
                                     guard.pointer_abs_dev = Some((evt.device.clone(), pa));
@@ -199,12 +236,17 @@ impl EiInputDriver {
             })
             .map_err(|e| BackendError::Internal(format!("spawning EIS event thread: {e}")))?;
 
-        handshake_rx
+        let eis_timeout = Duration::from_millis(timing.eis_timeout_ms.clamp(500, 30_000));
+        tokio::time::timeout(eis_timeout, handshake_rx)
             .await
+            .map_err(|_| {
+                shutdown.notify_waiters();
+                BackendError::Unavailable("timed out during EIS handshake".into())
+            })?
             .map_err(|_| BackendError::Internal("EIS handshake thread exited early".into()))??;
 
         // Wait until devices are added AND resumed (`DeviceResumed`).
-        let deadline = tokio::time::sleep(Duration::from_secs(4));
+        let deadline = tokio::time::sleep(eis_timeout);
         tokio::pin!(deadline);
         loop {
             {
@@ -221,6 +263,7 @@ impl EiInputDriver {
             tokio::select! {
                 () = ready_notify.notified() => {}
                 () = &mut deadline => {
+                    shutdown.notify_waiters();
                     return Err(BackendError::Unavailable("timed out waiting for resumed EIS devices".into()));
                 }
             }
@@ -229,9 +272,15 @@ impl EiInputDriver {
         Ok(Self {
             state,
             sequence: AtomicU64::new(1),
-            cursor_x: Mutex::new(0.0),
-            cursor_y: Mutex::new(0.0),
+            cursor_pos: Mutex::new(None),
+            timing,
+            shutdown,
         })
+    }
+
+    /// Returns the last known cursor position in logical coordinates, if any motion was sent.
+    pub async fn known_cursor_position(&self) -> Option<(f64, f64)> {
+        *self.cursor_pos.lock().await
     }
 
     fn next_seq(&self) -> u32 {
@@ -270,8 +319,7 @@ impl EiInputDriver {
         conn.flush()
             .map_err(|e| BackendError::Internal(format!("EIS flush: {e}")))?;
 
-        *self.cursor_x.lock().await = x;
-        *self.cursor_y.lock().await = y;
+        *self.cursor_pos.lock().await = Some((x, y));
         Ok(())
     }
 
@@ -367,7 +415,14 @@ impl EiInputDriver {
             .ok_or_else(|| {
                 BackendError::Internal(format!("hex key '{digit}' missing in keymap"))
             })?;
-            self.tap_evdev(key.evdev_code).await?;
+            if key.needs_shift {
+                self.send_key(EVDEV_LEFTSHIFT, true).await?;
+            }
+            let res = self.tap_evdev(key.evdev_code).await;
+            if key.needs_shift {
+                let _ = self.send_key(EVDEV_LEFTSHIFT, false).await;
+            }
+            res?;
         }
         self.press_keys("Return", 1).await
     }
@@ -404,19 +459,24 @@ impl EiInputDriver {
         target_x: f64,
         target_y: f64,
     ) -> Result<(), BackendError> {
-        let sx = *self.cursor_x.lock().await;
-        let sy = *self.cursor_y.lock().await;
+        let Some((sx, sy)) = *self.cursor_pos.lock().await else {
+            // Avoid arcing from a phantom (0, 0) on the very first pointer move.
+            return self.move_abs_internal(target_x, target_y).await;
+        };
         let dx = target_x - sx;
         let dy = target_y - sy;
         let dist = dx.hypot(dy);
         if dist < 8.0 {
             return self.move_abs_internal(target_x, target_y).await;
         }
-        let steps = ((dist / 120.0).ceil() as usize).clamp(4, 8);
+        let min_steps = self.timing.human_move_min_steps.max(1) as usize;
+        let max_steps = self.timing.human_move_max_steps.max(min_steps as u32) as usize;
+        let steps = ((dist / 120.0).ceil() as usize).clamp(min_steps, max_steps);
         // Slight natural orthogonal arc proportional to distance, capped at 8px.
         let arc = (dist * 0.015).min(8.0);
         let nx = -dy / dist;
         let ny = dx / dist;
+        let step_delay = Duration::from_millis(self.timing.human_step_ms);
         for step in 1..steps {
             let t = step as f64 / steps as f64;
             let ease = 1.0 - (1.0 - t).powi(2);
@@ -424,10 +484,10 @@ impl EiInputDriver {
             let ix = sx + dx * ease + nx * curve;
             let iy = sy + dy * ease + ny * curve;
             self.move_abs_internal(ix, iy).await?;
-            tokio::time::sleep(Duration::from_millis(12)).await;
+            tokio::time::sleep(step_delay).await;
         }
         self.move_abs_internal(target_x, target_y).await?;
-        tokio::time::sleep(Duration::from_millis(18)).await;
+        tokio::time::sleep(Duration::from_millis(self.timing.click_hold_ms)).await;
         Ok(())
     }
 
@@ -447,29 +507,44 @@ impl EiInputDriver {
             self.move_abs_internal(x, y).await?;
         }
         self.with_modifiers(modifiers, true).await?;
-        for _ in 0..count.max(1) {
-            self.button_event(button, true).await?;
-            if human_like {
-                tokio::time::sleep(Duration::from_millis(18)).await;
+        let clicks = count.max(1);
+        let mut click_err: Option<BackendError> = None;
+        for i in 0..clicks {
+            if let Err(err) = self.button_event(button, true).await {
+                click_err = Some(err);
+                break;
             }
-            self.button_event(button, false).await?;
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            if human_like && self.timing.click_hold_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(self.timing.click_hold_ms)).await;
+            }
+            if let Err(err) = self.button_event(button, false).await {
+                click_err = Some(err);
+                break;
+            }
+            if i + 1 < clicks && self.timing.click_gap_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(self.timing.click_gap_ms)).await;
+            }
         }
-        self.with_modifiers(modifiers, false).await?;
+        let _ = self.with_modifiers(modifiers, false).await;
+        if let Some(err) = click_err {
+            return Err(err);
+        }
         Ok(())
     }
 
-    /// Types text with optional human-like per-character cadence (`14..22ms` delay).
+    /// Types text with optional human-like per-character cadence.
     pub async fn type_text_with_mode(
         &self,
         text: &str,
         human_like: bool,
     ) -> Result<(), BackendError> {
+        let base_ms = self.timing.type_key_ms;
         for (idx, ch) in text.chars().enumerate() {
             self.type_char_internal(ch).await?;
-            if human_like {
-                // Deterministic pseudo-jitter between 14ms and 24ms without needing rand crate.
-                let delay = 14 + ((idx as u64 * 7 + ch as u64) % 11);
+            if human_like && base_ms > 0 {
+                // Deterministic pseudo-jitter around configured base_ms without needing rand crate.
+                let jitter = (idx as u64 * 7 + ch as u64) % 9;
+                let delay = base_ms.saturating_sub(2) + jitter;
                 tokio::time::sleep(Duration::from_millis(delay)).await;
             }
         }
@@ -485,17 +560,22 @@ impl EiInputDriver {
             if k.needs_altgr {
                 self.send_key(EVDEV_RIGHTALT, true).await?;
             }
-            if k.needs_shift {
-                self.send_key(EVDEV_LEFTSHIFT, true).await?;
+            if k.needs_shift
+                && let Err(err) = self.send_key(EVDEV_LEFTSHIFT, true).await
+            {
+                if k.needs_altgr {
+                    let _ = self.send_key(EVDEV_RIGHTALT, false).await;
+                }
+                return Err(err);
             }
-            self.tap_evdev(k.evdev_code).await?;
+            let tap_res = self.tap_evdev(k.evdev_code).await;
             if k.needs_shift {
-                self.send_key(EVDEV_LEFTSHIFT, false).await?;
+                let _ = self.send_key(EVDEV_LEFTSHIFT, false).await;
             }
             if k.needs_altgr {
-                self.send_key(EVDEV_RIGHTALT, false).await?;
+                let _ = self.send_key(EVDEV_RIGHTALT, false).await;
             }
-            Ok(())
+            tap_res
         } else {
             self.type_unicode_hex(ch).await
         }
@@ -533,16 +613,18 @@ impl InputDriver for EiInputDriver {
         Box::pin(async move {
             self.move_abs_internal(start_x, start_y).await?;
             self.button_event(button, true).await?;
-            const STEPS: usize = 12;
-            for step in 1..=STEPS {
-                let t = step as f64 / STEPS as f64;
+            let dist = (end_x - start_x).hypot(end_y - start_y);
+            let steps = ((dist / 60.0).ceil() as usize).clamp(6, 20);
+            let step_delay = Duration::from_millis(self.timing.human_step_ms);
+            for step in 1..=steps {
+                let t = step as f64 / steps as f64;
                 let ix = start_x + (end_x - start_x) * t;
                 let iy = start_y + (end_y - start_y) * t;
                 if let Err(err) = self.move_abs_internal(ix, iy).await {
                     let _ = self.button_event(button, false).await;
                     return Err(err);
                 }
-                tokio::time::sleep(Duration::from_millis(12)).await;
+                tokio::time::sleep(step_delay).await;
             }
             self.button_event(button, false).await?;
             Ok(())
@@ -602,11 +684,7 @@ impl InputDriver for EiInputDriver {
     }
 
     fn cursor_position(&self) -> BoxFuture<'_, (f64, f64)> {
-        Box::pin(async move {
-            let x = *self.cursor_x.lock().await;
-            let y = *self.cursor_y.lock().await;
-            Ok((x, y))
-        })
+        Box::pin(async move { Ok(self.cursor_pos.lock().await.unwrap_or((0.0, 0.0))) })
     }
 
     fn type_text(&self, text: &str) -> BoxFuture<'_, ()> {
@@ -626,16 +704,26 @@ impl InputDriver for EiInputDriver {
             }
 
             self.with_modifiers(&mods, true).await?;
-            if resolved.needs_altgr {
-                self.send_key(EVDEV_RIGHTALT, true).await?;
+            if resolved.needs_altgr
+                && let Err(err) = self.send_key(EVDEV_RIGHTALT, true).await
+            {
+                let _ = self.with_modifiers(&mods, false).await;
+                return Err(err);
             }
+            let mut tap_err: Option<BackendError> = None;
             for _ in 0..repeat.max(1) {
-                self.tap_evdev(resolved.evdev_code).await?;
+                if let Err(err) = self.tap_evdev(resolved.evdev_code).await {
+                    tap_err = Some(err);
+                    break;
+                }
             }
             if resolved.needs_altgr {
-                self.send_key(EVDEV_RIGHTALT, false).await?;
+                let _ = self.send_key(EVDEV_RIGHTALT, false).await;
             }
-            self.with_modifiers(&mods, false).await?;
+            let _ = self.with_modifiers(&mods, false).await;
+            if let Some(err) = tap_err {
+                return Err(err);
+            }
             Ok(())
         })
     }
@@ -652,11 +740,23 @@ impl InputDriver for EiInputDriver {
             }
 
             self.with_modifiers(&mods, true).await?;
-            self.send_key(resolved.evdev_code, true).await?;
-            tokio::time::sleep(Duration::from_secs_f64(seconds.clamp(0.0, 10.0))).await;
-            self.send_key(resolved.evdev_code, false).await?;
-            self.with_modifiers(&mods, false).await?;
-            Ok(())
+            if resolved.needs_altgr
+                && let Err(err) = self.send_key(EVDEV_RIGHTALT, true).await
+            {
+                let _ = self.with_modifiers(&mods, false).await;
+                return Err(err);
+            }
+            let press_res = self.send_key(resolved.evdev_code, true).await;
+            if press_res.is_ok() {
+                let max_secs = self.timing.max_hold_secs.max(1) as f64;
+                tokio::time::sleep(Duration::from_secs_f64(seconds.clamp(0.0, max_secs))).await;
+                let _ = self.send_key(resolved.evdev_code, false).await;
+            }
+            if resolved.needs_altgr {
+                let _ = self.send_key(EVDEV_RIGHTALT, false).await;
+            }
+            let _ = self.with_modifiers(&mods, false).await;
+            press_res
         })
     }
 }

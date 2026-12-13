@@ -3,6 +3,7 @@ use std::{
     io::{Read, Write},
     process::Stdio,
     sync::Arc,
+    time::Duration,
 };
 
 use ashpd::desktop::{
@@ -17,6 +18,7 @@ use crate::backend::traits::{BackendError, BoxFuture, Clipboard};
 
 const TEXT_UTF8_MIME: &str = "text/plain;charset=utf-8";
 const TEXT_PLAIN_MIME: &str = "text/plain";
+const CLIPBOARD_IO_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone)]
 struct PortalClipboardContext {
@@ -78,20 +80,29 @@ impl DesktopClipboard {
             tokio::pin!(stream);
             while let Some((_sess, mime, serial)) = stream.next().await {
                 let text = listener_text.lock().await.clone();
-                if let Ok(fd) = listener_proxy
-                    .selection_write(&listener_session, serial)
-                    .await
+                if let Ok(Ok(fd)) = tokio::time::timeout(
+                    CLIPBOARD_IO_TIMEOUT,
+                    listener_proxy.selection_write(&listener_session, serial),
+                )
+                .await
                 {
                     let std_fd: std::os::fd::OwnedFd = fd.into();
-                    let ok = tokio::task::spawn_blocking(move || {
-                        let mut f = File::from(std_fd);
-                        f.write_all(text.as_bytes()).is_ok()
-                    })
+                    let ok = tokio::time::timeout(
+                        CLIPBOARD_IO_TIMEOUT,
+                        tokio::task::spawn_blocking(move || {
+                            let mut f = File::from(std_fd);
+                            f.write_all(text.as_bytes()).is_ok()
+                        }),
+                    )
                     .await
+                    .ok()
+                    .and_then(Result::ok)
                     .unwrap_or(false);
-                    let _ = listener_proxy
-                        .selection_write_done(&listener_session, serial, ok)
-                        .await;
+                    let _ = tokio::time::timeout(
+                        CLIPBOARD_IO_TIMEOUT,
+                        listener_proxy.selection_write_done(&listener_session, serial, ok),
+                    )
+                    .await;
                     tracing::debug!(mime, ok, "served portal clipboard transfer");
                 }
             }
@@ -111,15 +122,23 @@ impl Clipboard for DesktopClipboard {
         Box::pin(async move {
             if let Some(ctx) = self.portal.lock().await.clone() {
                 for mime in [TEXT_UTF8_MIME, TEXT_PLAIN_MIME] {
-                    if let Ok(fd) = ctx.proxy.selection_read(&ctx.session, mime).await {
+                    if let Ok(Ok(fd)) = tokio::time::timeout(
+                        CLIPBOARD_IO_TIMEOUT,
+                        ctx.proxy.selection_read(&ctx.session, mime),
+                    )
+                    .await
+                    {
                         let std_fd: std::os::fd::OwnedFd = fd.into();
-                        let read_res = tokio::task::spawn_blocking(move || {
-                            let mut f = File::from(std_fd);
-                            let mut buf = String::new();
-                            f.read_to_string(&mut buf).map(|_| buf)
-                        })
+                        let read_res = tokio::time::timeout(
+                            CLIPBOARD_IO_TIMEOUT,
+                            tokio::task::spawn_blocking(move || {
+                                let mut f = File::from(std_fd);
+                                let mut buf = String::new();
+                                f.read_to_string(&mut buf).map(|_| buf)
+                            }),
+                        )
                         .await;
-                        if let Ok(Ok(text)) = read_res {
+                        if let Ok(Ok(Ok(text))) = read_res {
                             return Ok(text);
                         }
                     }
@@ -148,16 +167,18 @@ impl Clipboard for DesktopClipboard {
         Box::pin(async move {
             if let Some(ctx) = self.portal.lock().await.clone() {
                 *ctx.shared_text.lock().await = owned.clone();
-                if ctx
-                    .proxy
-                    .set_selection(
-                        &ctx.session,
-                        SetSelectionOptions::default()
-                            .set_mime_types(&[TEXT_UTF8_MIME, TEXT_PLAIN_MIME]),
+                if matches!(
+                    tokio::time::timeout(
+                        CLIPBOARD_IO_TIMEOUT,
+                        ctx.proxy.set_selection(
+                            &ctx.session,
+                            SetSelectionOptions::default()
+                                .set_mime_types(&[TEXT_UTF8_MIME, TEXT_PLAIN_MIME]),
+                        ),
                     )
-                    .await
-                    .is_ok()
-                {
+                    .await,
+                    Ok(Ok(()))
+                ) {
                     return Ok(());
                 }
             }
@@ -181,12 +202,14 @@ impl Clipboard for DesktopClipboard {
 }
 
 async fn read_cmd_stdout(bin: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(bin)
-        .args(args)
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .output()
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(CLIPBOARD_IO_TIMEOUT, cmd.output())
         .await
+        .ok()?
         .ok()?;
     if !out.status.success() {
         return None;
@@ -200,15 +223,25 @@ async fn write_cmd_stdin(bin: &str, args: &[&str], input: &str) -> bool {
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .kill_on_drop(true)
         .spawn()
     else {
         return false;
     };
     if let Some(mut stdin) = child.stdin.take() {
-        if stdin.write_all(input.as_bytes()).await.is_err() {
+        let write_ok =
+            tokio::time::timeout(CLIPBOARD_IO_TIMEOUT, stdin.write_all(input.as_bytes()))
+                .await
+                .is_ok_and(|r| r.is_ok());
+        drop(stdin);
+        if !write_ok {
+            let _ = child.kill().await;
             return false;
         }
-        drop(stdin);
     }
-    child.wait().await.map(|s| s.success()).unwrap_or(false)
+    tokio::time::timeout(CLIPBOARD_IO_TIMEOUT, child.wait())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_some_and(|s| s.success())
 }

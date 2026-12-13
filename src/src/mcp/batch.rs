@@ -7,17 +7,15 @@ use rmcp::{
 };
 use serde::de::DeserializeOwned;
 
-use crate::{
-    backend::traits::CapturedFrame,
-    mcp::{
-        schema::{
-            ActionStep, ActionsParams, AssertWindowParams, BatchTool, ClickElementParams,
-            ClickParams, DragParams, FindTextParams, HoldKeysParams, MouseButtonParams,
-            MovePointerParams, PressKeysParams, ScreenshotParams, ScrollParams, SetClipboardParams,
-            SleepParams, TypeIntoParams, TypeTextParams, WaitForParams, WindowIdParams, ZoomParams,
-        },
-        server::SuperpowerServer,
+use crate::mcp::{
+    schema::{
+        ActionStep, ActionsParams, AssertWindowParams, BatchTool, ClickElementParams, ClickParams,
+        DragParams, FindElementsParams, FindTextParams, GetUiTreeParams, HoldKeysParams,
+        ListWindowsParams, MouseButtonParams, MovePointerParams, OpenApplicationParams, OpenParams,
+        PressKeysParams, ScreenshotParams, ScrollParams, SetClipboardParams, SleepParams,
+        TypeIntoParams, TypeTextParams, WaitForParams, WindowIdParams, ZoomParams,
     },
+    server::{RenderedFrame, SuperpowerServer},
 };
 
 #[derive(Debug)]
@@ -25,7 +23,7 @@ pub enum StepOutcome {
     Message(String),
     Image {
         summary: String,
-        frame: CapturedFrame,
+        rendered: RenderedFrame,
     },
 }
 
@@ -44,14 +42,23 @@ pub async fn run_actions(
 
     let stop_on_error = params.stop_on_error.unwrap_or(true);
     let mut log_lines = Vec::with_capacity(params.steps.len());
-    let mut last_frame: Option<CapturedFrame> = None;
+    let mut last_rendered: Option<RenderedFrame> = None;
+    let mut last_step_hash: u64 = 0;
 
     for (idx, step) in params.steps.iter().enumerate() {
+        let next_needs_baseline = params
+            .steps
+            .get(idx + 1)
+            .is_some_and(|next| next.tool == BatchTool::AssertScreenChanged);
+        if next_needs_baseline && last_step_hash == 0 {
+            last_step_hash = server.snapshot_current_hash().await;
+        }
+
         let max_attempts = u32::from(step.retries.unwrap_or(0).min(3)) + 1;
         let mut attempt = 0;
         let result = loop {
             attempt += 1;
-            match execute_step(server, step).await {
+            match execute_step(server, step, last_step_hash).await {
                 Ok(outcome) => break Ok(outcome),
                 Err(err) if attempt < max_attempts => {
                     tracing::debug!(step = idx + 1, attempt, error = %err.message, "retrying batch step");
@@ -64,10 +71,14 @@ pub async fn run_actions(
         match result {
             Ok(StepOutcome::Message(msg)) => {
                 log_lines.push(format!("[{}] {:?}: {}", idx + 1, step.tool, msg));
+                if step.tool == BatchTool::AssertScreenChanged {
+                    last_step_hash = server.snapshot_current_hash().await;
+                }
             }
-            Ok(StepOutcome::Image { summary, frame }) => {
+            Ok(StepOutcome::Image { summary, rendered }) => {
                 log_lines.push(format!("[{}] {:?}: {}", idx + 1, step.tool, summary));
-                last_frame = Some(frame);
+                last_rendered = Some(rendered);
+                last_step_hash = server.snapshot_current_hash().await;
             }
             Err(err) => {
                 log_lines.push(format!(
@@ -78,10 +89,10 @@ pub async fn run_actions(
                 ));
                 if stop_on_error {
                     let mut contents = vec![ContentBlock::text(log_lines.join("\n"))];
-                    if let Some(frame) = last_frame {
+                    if let Some(rendered) = last_rendered {
                         contents.push(ContentBlock::image(
-                            BASE64.encode(&frame.bytes),
-                            frame.mime_type,
+                            BASE64.encode(&rendered.frame.bytes),
+                            rendered.frame.mime_type,
                         ));
                     }
                     return Ok(CallToolResult::error(contents));
@@ -91,18 +102,11 @@ pub async fn run_actions(
     }
 
     let mut contents = vec![ContentBlock::text(log_lines.join("\n"))];
-    if let Some(frame) = last_frame {
-        let meta = serde_json::json!({
-            "width": frame.width,
-            "height": frame.height,
-            "mime_type": frame.mime_type,
-            "changed": frame.changed,
-            "source": frame.source,
-        });
-        contents.push(ContentBlock::text(meta.to_string()));
+    if let Some(rendered) = last_rendered {
+        contents.push(ContentBlock::text(rendered.meta_json().to_string()));
         contents.push(ContentBlock::image(
-            BASE64.encode(&frame.bytes),
-            frame.mime_type,
+            BASE64.encode(&rendered.frame.bytes),
+            rendered.frame.mime_type,
         ));
     }
     Ok(CallToolResult::success(contents))
@@ -121,21 +125,28 @@ fn parse_args<T: DeserializeOwned>(step: &ActionStep) -> Result<T, ErrorData> {
 async fn execute_step(
     server: &SuperpowerServer,
     step: &ActionStep,
+    baseline_hash: u64,
 ) -> Result<StepOutcome, ErrorData> {
     match step.tool {
         BatchTool::Screenshot => {
             let args: ScreenshotParams = parse_args(step)?;
-            let (maybe_frame, summary) = server.exec_screenshot(args).await?;
-            match maybe_frame {
-                Some(frame) => Ok(StepOutcome::Image { summary, frame }),
+            let (maybe_rendered, summary) = server.exec_screenshot(args).await?;
+            match maybe_rendered {
+                Some(rendered) => Ok(StepOutcome::Image { summary, rendered }),
                 None => Ok(StepOutcome::Message(summary)),
             }
         }
         BatchTool::Zoom => {
             let args: ZoomParams = parse_args(step)?;
-            let frame = server.exec_zoom(args).await?;
-            let summary = format!("{}x{} region", frame.width, frame.height);
-            Ok(StepOutcome::Image { summary, frame })
+            let rendered = server.exec_zoom(args).await?;
+            let summary = format!(
+                "{}x{} zoom (desktop {}x{})",
+                rendered.frame.width,
+                rendered.frame.height,
+                rendered.desktop_width,
+                rendered.desktop_height
+            );
+            Ok(StepOutcome::Image { summary, rendered })
         }
         BatchTool::Click => {
             let args: ClickParams = parse_args(step)?;
@@ -182,14 +193,43 @@ async fn execute_step(
             let msg = server.exec_hold_keys(args).await?;
             Ok(StepOutcome::Message(msg))
         }
+        BatchTool::GetClipboard => {
+            let msg = server.exec_get_clipboard().await?;
+            Ok(StepOutcome::Message(msg))
+        }
         BatchTool::SetClipboard => {
             let args: SetClipboardParams = parse_args(step)?;
             let msg = server.exec_set_clipboard(args).await?;
             Ok(StepOutcome::Message(msg))
         }
+        BatchTool::OpenApplication => {
+            let args: OpenApplicationParams = parse_args(step)?;
+            let msg = server.exec_open_application(args).await?;
+            Ok(StepOutcome::Message(msg))
+        }
+        BatchTool::Open => {
+            let args: OpenParams = parse_args(step)?;
+            let msg = server.exec_open(args).await?;
+            Ok(StepOutcome::Message(msg))
+        }
+        BatchTool::ListWindows => {
+            let args: ListWindowsParams = parse_args(step)?;
+            let msg = server.exec_list_windows(args).await?;
+            Ok(StepOutcome::Message(msg))
+        }
         BatchTool::ActivateWindow => {
             let args: WindowIdParams = parse_args(step)?;
             let msg = server.exec_activate_window(args).await?;
+            Ok(StepOutcome::Message(msg))
+        }
+        BatchTool::GetUiTree => {
+            let args: GetUiTreeParams = parse_args(step)?;
+            let msg = server.exec_get_ui_tree(args).await?;
+            Ok(StepOutcome::Message(msg))
+        }
+        BatchTool::FindElements => {
+            let args: FindElementsParams = parse_args(step)?;
+            let msg = server.exec_find_elements(args).await?;
             Ok(StepOutcome::Message(msg))
         }
         BatchTool::ClickElement => {
@@ -205,7 +245,28 @@ async fn execute_step(
         BatchTool::FindText => {
             let args: FindTextParams = parse_args(step)?;
             let matches = server.exec_find_text(args).await?;
-            Ok(StepOutcome::Message(format!("{} match(es)", matches.len())))
+            if matches.is_empty() {
+                Ok(StepOutcome::Message("0 matches".to_string()))
+            } else {
+                let preview = matches
+                    .iter()
+                    .take(5)
+                    .map(|m| {
+                        format!(
+                            "{:?} @({:.0}, {:.0}) [{}%]",
+                            m.text,
+                            m.center_x,
+                            m.center_y,
+                            m.confidence.round()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                Ok(StepOutcome::Message(format!(
+                    "{} match(es): {preview}",
+                    matches.len()
+                )))
+            }
         }
         BatchTool::WaitFor => {
             let args: WaitForParams = parse_args(step)?;
@@ -218,7 +279,7 @@ async fn execute_step(
             Ok(StepOutcome::Message(msg))
         }
         BatchTool::AssertScreenChanged => {
-            let msg = server.exec_assert_screen_changed(0).await?;
+            let msg = server.exec_assert_screen_changed(baseline_hash).await?;
             Ok(StepOutcome::Message(msg))
         }
         BatchTool::AssertTextVisible => {
@@ -252,11 +313,9 @@ async fn execute_step(
         }
         BatchTool::Sleep => {
             let args: SleepParams = parse_args(step)?;
-            tokio::time::sleep(Duration::from_millis(args.ms.min(10_000))).await;
-            Ok(StepOutcome::Message(format!(
-                "slept {}ms",
-                args.ms.min(10_000)
-            )))
+            let ms = args.ms.min(10_000);
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            Ok(StepOutcome::Message(format!("slept {ms}ms")))
         }
     }
 }

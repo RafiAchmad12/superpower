@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-export PATH="${HOME}/.cargo/bin:${PATH}"
+export PATH="${CARGO_HOME:-${HOME}/.cargo}/bin:${PATH}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-INSTALL_DIR="${HOME}/.local/bin"
+INSTALL_DIR="${INSTALL_DIR:-${HOME}/.local/bin}"
 BIN_TARGET="${INSTALL_DIR}/superpower-mcp"
 
 echo "==> Installing Ubuntu/Kubuntu Wayland runtime dependencies..."

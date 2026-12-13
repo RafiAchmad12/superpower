@@ -3,8 +3,9 @@ use std::{
     fs,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 use anyhow::Result;
@@ -53,6 +54,7 @@ impl Default for LiveStatus {
 pub struct StatusTracker {
     paths: AppPaths,
     step: AtomicU64,
+    in_flight: AtomicUsize,
     live: Arc<RwLock<LiveStatus>>,
     notify: Arc<Notify>,
     task: Mutex<Option<AbortHandle>>,
@@ -74,6 +76,7 @@ impl StatusTracker {
         Self {
             paths,
             step: AtomicU64::new(0),
+            in_flight: AtomicUsize::new(0),
             live: Arc::new(RwLock::new(LiveStatus::default())),
             notify: Arc::new(Notify::new()),
             task: Mutex::new(None),
@@ -107,14 +110,19 @@ impl StatusTracker {
     }
 
     pub fn begin_tool(&self, tool: &str) {
+        self.in_flight.fetch_add(1, Ordering::Relaxed);
         let step = self.step.fetch_add(1, Ordering::Relaxed) + 1;
         self.write_status("working", tool, step);
     }
 
     pub fn end_tool(&self, tool: &str) {
+        let prev = self.in_flight.fetch_sub(1, Ordering::Relaxed);
+        let remaining = prev.saturating_sub(1);
         let step = self.step.load(Ordering::Relaxed);
         let state = if self.paths.pause_file.exists() {
             "paused"
+        } else if remaining > 0 {
+            "working"
         } else {
             "idle"
         };
@@ -131,12 +139,23 @@ impl StatusTracker {
         };
         if let Ok(mut guard) = self.live.try_write() {
             *guard = payload.clone();
+        } else if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let live = Arc::clone(&self.live);
+            let notify = Arc::clone(&self.notify);
+            let clone = payload.clone();
+            rt.spawn(async move {
+                *live.write().await = clone;
+                notify.notify_one();
+            });
         }
         self.notify.notify_one();
 
         if let Ok(json) = serde_json::to_string(&payload) {
-            let _ = fs::create_dir_all(&self.paths.config_dir);
-            let tmp = self.paths.status_file.with_extension("json.tmp");
+            let _ = fs::create_dir_all(&self.paths.runtime_dir);
+            let tmp = self
+                .paths
+                .runtime_dir
+                .join(format!(".live_status.{}.tmp", std::process::id()));
             if fs::write(&tmp, json).is_ok() {
                 let _ = fs::rename(&tmp, &self.paths.status_file);
             }
@@ -184,7 +203,7 @@ fn toggle_pause_file(paths: &AppPaths) -> bool {
         let _ = fs::remove_file(&paths.pause_file);
         false
     } else {
-        let _ = fs::create_dir_all(&paths.config_dir);
+        let _ = fs::create_dir_all(&paths.runtime_dir);
         let _ = fs::write(&paths.pause_file, "paused\n");
         true
     }
@@ -513,12 +532,44 @@ async fn run_sni_service(
     }
 }
 
-/// Standalone `superpower-mcp status-bar` command running the cross-distro `StatusNotifierItem`.
-pub fn run_status_bar(paths: &AppPaths) -> Result<()> {
-    let rt = tokio::runtime::Handle::current();
-    let live = Arc::new(RwLock::new(LiveStatus::default()));
+/// Standalone `superpower-mcp status-bar` command running the cross-distro `StatusNotifierItem`
+/// and tailing `live_status.json` for external MCP server activity.
+pub async fn run_status_bar(paths: &AppPaths) -> Result<()> {
+    let live = Arc::new(RwLock::new(
+        fs::read_to_string(&paths.status_file)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<LiveStatus>(&raw).ok())
+            .unwrap_or_default(),
+    ));
     let notify = Arc::new(Notify::new());
-    rt.block_on(run_sni_service(paths.clone(), live, notify))
+
+    let poll_paths = paths.clone();
+    let poll_live = Arc::clone(&live);
+    let poll_notify = Arc::clone(&notify);
+    let poller = tokio::spawn(async move {
+        let mut last_raw = String::new();
+        let mut last_paused = poll_paths.pause_file.exists();
+        loop {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let raw = fs::read_to_string(&poll_paths.status_file).unwrap_or_default();
+            let paused = poll_paths.pause_file.exists();
+            if raw != last_raw || paused != last_paused {
+                last_raw = raw.clone();
+                last_paused = paused;
+                let mut next = serde_json::from_str::<LiveStatus>(&raw).unwrap_or_default();
+                next.paused = paused;
+                if paused {
+                    next.state = "paused".to_string();
+                }
+                *poll_live.write().await = next;
+                poll_notify.notify_one();
+            }
+        }
+    });
+
+    let res = run_sni_service(paths.clone(), live, notify).await;
+    poller.abort();
+    res
 }
 
 #[cfg(test)]

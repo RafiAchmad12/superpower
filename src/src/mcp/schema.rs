@@ -9,13 +9,13 @@ pub struct ScreenshotParams {
     pub delay: Option<f64>,
     /// Optional crop region in desktop pixels.
     pub region: Option<Rect>,
-    /// Output image format (`jpeg`, `png`, or `webp`; defaults to `jpeg`).
+    /// Output image format (`jpeg`, `png`, or `webp` [lossless]; defaults to `jpeg`).
     pub format: Option<ImageFormat>,
     /// Overlay Set-of-Mark numbered bounding boxes on interactive AT-SPI2 elements (defaults to false).
     pub annotate: Option<bool>,
-    /// Overlay pixel coordinate ruler grid and live cursor crosshair (defaults to policy.default_ruler).
+    /// Overlay desktop-pixel coordinate ruler grid and live cursor crosshair (defaults to policy.default_ruler).
     pub ruler: Option<bool>,
-    /// Optional max width in pixels for token savings (e.g. 1280 or 960; 0 = native resolution).
+    /// Optional max display width in pixels for vision token savings (e.g. 1280 or 960; 0 = native). Click/ruler coordinates always remain in native desktop pixels.
     pub max_width: Option<u32>,
     /// Skip returning base64 image bytes if screen pixels did not change since last screenshot.
     pub skip_if_unchanged: Option<bool>,
@@ -23,27 +23,27 @@ pub struct ScreenshotParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ZoomParams {
-    /// Left edge column in latest screenshot pixels.
+    /// Left edge column in native desktop/ruler pixels.
     pub x: i32,
-    /// Top edge row in latest screenshot pixels.
+    /// Top edge row in native desktop/ruler pixels.
     pub y: i32,
-    /// Width of the crop region in pixels.
+    /// Width of the crop region in desktop pixels.
     pub width: u32,
-    /// Height of the crop region in pixels.
+    /// Height of the crop region in desktop pixels.
     pub height: u32,
-    /// Output image format (`jpeg`, `png`, or `webp`; defaults to `png` for sharp text).
+    /// Output image format (`jpeg`, `png`, or `webp` [lossless]; defaults to `png` for sharp text).
     pub format: Option<ImageFormat>,
     /// Nearest-neighbor upscale factor (`1..=4`; defaults to `1`).
     pub scale: Option<u8>,
-    /// Overlay full-screen pixel ruler ticks and cursor crosshair onto the zoomed crop (defaults to false).
+    /// Overlay desktop-pixel ruler ticks and cursor crosshair onto the zoomed crop (defaults to policy.default_ruler).
     pub ruler: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ClickParams {
-    /// Screenshot pixel column.
+    /// Native desktop/ruler pixel column (use ruler numbers directly even when screenshot is downscaled).
     pub x: f64,
-    /// Screenshot pixel row.
+    /// Native desktop/ruler pixel row (use ruler numbers directly even when screenshot is downscaled).
     pub y: f64,
     /// Mouse button (`left`, `right`, or `middle`; defaults to `left`).
     pub button: Option<MouseButton>,
@@ -59,9 +59,9 @@ pub struct ClickParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct MovePointerParams {
-    /// Screenshot pixel column.
+    /// Native desktop/ruler pixel column.
     pub x: f64,
-    /// Screenshot pixel row.
+    /// Native desktop/ruler pixel row.
     pub y: f64,
     /// Use smooth human-like cursor interpolation (defaults to policy.default_human_like).
     pub human_like: Option<bool>,
@@ -151,6 +151,12 @@ pub struct OpenApplicationParams {
 pub struct OpenParams {
     /// Absolute path, `~/...` path, directory, or URL.
     pub target: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema, Default)]
+pub struct ListWindowsParams {
+    /// Return compact one-line-per-window text instead of JSON (saves tokens; defaults to false).
+    pub compact: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -250,7 +256,7 @@ pub enum WaitCondition {
 pub struct WaitForParams {
     /// Condition to wait for.
     pub condition: WaitCondition,
-    /// Query/window matcher (required for all conditions except `ui_idle`).
+    /// Query/window matcher (required for all conditions except `ui_idle` and `screen_changed`).
     pub value: Option<String>,
     /// Optional window ID scope for `element_visible` or `text_visible`.
     pub window: Option<u64>,
@@ -286,8 +292,14 @@ pub enum BatchTool {
     TypeText,
     PressKeys,
     HoldKeys,
+    GetClipboard,
     SetClipboard,
+    OpenApplication,
+    Open,
+    ListWindows,
     ActivateWindow,
+    GetUiTree,
+    FindElements,
     ClickElement,
     TypeInto,
     FindText,

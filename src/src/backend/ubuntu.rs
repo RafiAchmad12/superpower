@@ -1,6 +1,9 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::SystemTime,
 };
 
 use ashpd::desktop::{Session, remote_desktop::RemoteDesktop};
@@ -13,7 +16,7 @@ use crate::{
         clipboard::DesktopClipboard,
         ei_input::EiInputDriver,
         portal_session::establish_portal_session,
-        traits::{BackendError, CoordMapper, InputDriver, WindowManager},
+        traits::{BackendError, CoordMapper, InputDriver, Rect, WindowInfo, WindowManager},
         windows_gnome::UbuntuWindowManager,
     },
     config::{AppPaths, SafetyPolicy},
@@ -31,12 +34,17 @@ struct ActiveSession {
     logical_mapper: Option<CoordMapper>,
 }
 
+struct CachedPolicy {
+    mtime: Option<SystemTime>,
+    policy: SafetyPolicy,
+}
+
 /// Coordinates lazy 1-time portal initialization and provides capture, input,
 /// window management, clipboard, safety guardrails, and AT-SPI2 semantic inspection.
 #[derive(Clone)]
 pub struct UbuntuBackend {
     paths: AppPaths,
-    policy: SafetyPolicy,
+    policy_cache: Arc<std::sync::Mutex<CachedPolicy>>,
     session: Arc<Mutex<Option<ActiveSession>>>,
     clipboard: Arc<DesktopClipboard>,
     windows: Arc<UbuntuWindowManager>,
@@ -59,10 +67,13 @@ impl UbuntuBackend {
                 );
             }
         }
+        let mtime = std::fs::metadata(&paths.policy_file)
+            .ok()
+            .and_then(|m| m.modified().ok());
         let policy = paths.load_policy().unwrap_or_default();
         Self {
             paths,
-            policy,
+            policy_cache: Arc::new(std::sync::Mutex::new(CachedPolicy { mtime, policy })),
             session: Arc::new(Mutex::new(None)),
             clipboard: Arc::new(DesktopClipboard::new()),
             windows: Arc::new(UbuntuWindowManager::new()),
@@ -107,7 +118,9 @@ impl UbuntuBackend {
             self.clipboard.attach_portal(cb_proxy, shared_session).await;
         }
 
-        let input = Arc::new(EiInputDriver::connect(handles.eis_fd).await?);
+        let policy = self.policy();
+        self.windows.apply_policy(&policy).await;
+        let input = Arc::new(EiInputDriver::connect(handles.eis_fd, policy.input_timing).await?);
         let dyn_input: Arc<dyn InputDriver> = input.clone();
         self.windows.attach_input(dyn_input).await;
 
@@ -163,10 +176,7 @@ impl UbuntuBackend {
     }
 
     /// Converts a logical window rectangle into physical screenshot pixels for cropping/OCR.
-    pub async fn logical_rect_to_screenshot(
-        &self,
-        rect: crate::backend::traits::Rect,
-    ) -> crate::backend::traits::Rect {
+    pub async fn logical_rect_to_screenshot(&self, rect: Rect) -> Rect {
         let guard = self.session.lock().await;
         let Some(active) = guard.as_ref() else {
             return rect;
@@ -176,6 +186,50 @@ impl UbuntuBackend {
         };
         let phys = active.capture.latest_physical_size().await;
         mapper.logical_rect_to_screenshot(rect, phys)
+    }
+
+    /// Converts a batch of logical rectangles into physical screenshot pixels in one lock pass.
+    pub async fn logical_rects_to_screenshot(&self, rects: &[Rect]) -> Vec<Rect> {
+        let guard = self.session.lock().await;
+        let Some(active) = guard.as_ref() else {
+            return rects.to_vec();
+        };
+        let Some(mapper) = active.logical_mapper else {
+            return rects.to_vec();
+        };
+        let phys = active.capture.latest_physical_size().await;
+        rects
+            .iter()
+            .map(|&r| mapper.logical_rect_to_screenshot(r, phys))
+            .collect()
+    }
+
+    /// Returns the last known cursor position in screenshot pixels, or `None` if no motion occurred yet.
+    pub async fn known_cursor_screenshot_px(&self) -> Option<(f64, f64)> {
+        let guard = self.session.lock().await;
+        let active = guard.as_ref()?;
+        let (lx, ly) = active.input.known_cursor_position().await?;
+        let phys = active.capture.latest_physical_size().await;
+        Some(match active.logical_mapper {
+            Some(mapper) => mapper.logical_to_screenshot(lx, ly, phys),
+            None => (lx, ly),
+        })
+    }
+
+    /// Lists windows after syncing the latest hot-reloaded `SafetyPolicy` filters.
+    pub async fn list_windows(&self) -> Result<Vec<WindowInfo>, BackendError> {
+        let policy = self.policy();
+        self.windows.apply_policy(&policy).await;
+        self.windows.list_windows().await
+    }
+
+    /// Looks up cached/live metadata for `window_id` so AT-SPI2 can match KWin/GNOME-ext IDs.
+    pub async fn window_hint(&self, window_id: u64) -> Option<WindowInfo> {
+        self.list_windows()
+            .await
+            .ok()?
+            .into_iter()
+            .find(|w| w.id == window_id)
     }
 
     pub fn clipboard(&self) -> &Arc<DesktopClipboard> {
@@ -209,25 +263,81 @@ impl UbuntuBackend {
         }
     }
 
-    pub fn policy(&self) -> &SafetyPolicy {
-        &self.policy
+    /// Returns the active `SafetyPolicy`, hot-reloading `policy.json` whenever its mtime changes.
+    pub fn policy(&self) -> SafetyPolicy {
+        let disk_mtime = std::fs::metadata(&self.paths.policy_file)
+            .ok()
+            .and_then(|m| m.modified().ok());
+        if let Ok(mut guard) = self.policy_cache.lock() {
+            if guard.mtime != disk_mtime {
+                match self.paths.load_policy() {
+                    Ok(fresh) => {
+                        guard.policy = fresh;
+                        guard.mtime = disk_mtime;
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to reload policy.json; keeping cached policy");
+                    }
+                }
+            }
+            return guard.policy.clone();
+        }
+        self.paths.load_policy().unwrap_or_default()
     }
 
     pub async fn guard_mutation(&self) -> Result<(), BackendError> {
         let paused = self.is_paused().await;
-        check_mutation_allowed(&self.policy, paused)
+        let policy = self.policy();
+        check_mutation_allowed(&policy, paused, Some(&self.paths.policy_file))
     }
 
     pub async fn guard_focused_window(&self) -> Result<(), BackendError> {
-        if let Ok(windows) = self.windows.list_windows().await
+        self.guard_focused_window_with(None).await
+    }
+
+    /// Checks whether the currently focused window is allowed, optionally reusing an already-fetched window list.
+    pub async fn guard_focused_window_with(
+        &self,
+        prefetched: Option<&[WindowInfo]>,
+    ) -> Result<(), BackendError> {
+        let policy = self.policy();
+        if let Some(windows) = prefetched {
+            if let Some(focused) = windows.iter().find(|w| w.is_focused) {
+                check_window_allowed(&policy, focused)?;
+            }
+            return Ok(());
+        }
+        if let Ok(windows) = self.list_windows().await
             && let Some(focused) = windows.iter().find(|w| w.is_focused)
         {
-            check_window_allowed(&self.policy, focused)?;
+            check_window_allowed(&policy, focused)?;
+        }
+        Ok(())
+    }
+
+    /// Blocks pointer actions landing inside a focused blocked app or system authentication dialog.
+    pub async fn guard_pointer_target(
+        &self,
+        logical_x: f64,
+        logical_y: f64,
+    ) -> Result<(), BackendError> {
+        let policy = self.policy();
+        if let Ok(windows) = self.list_windows().await {
+            for win in windows.iter().filter(|w| w.is_focused) {
+                let in_x = logical_x >= f64::from(win.frame.x)
+                    && logical_x <= f64::from(win.frame.x) + f64::from(win.frame.width);
+                let in_y = logical_y >= f64::from(win.frame.y)
+                    && logical_y <= f64::from(win.frame.y) + f64::from(win.frame.height);
+                if in_x && in_y {
+                    check_window_allowed(&policy, win)?;
+                }
+            }
         }
         Ok(())
     }
 
     pub fn guard_element_typing(&self, el: &UiElement) -> Result<(), BackendError> {
-        check_element_typing_allowed(&self.policy, el)
+        let policy = self.policy();
+        check_element_typing_allowed(&policy, el)
     }
 }

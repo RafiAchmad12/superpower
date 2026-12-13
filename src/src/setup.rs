@@ -12,11 +12,18 @@ use crate::{
         windows_gnome::UbuntuWindowManager,
     },
     config::AppPaths,
+    mcp::server::ServerProfile,
 };
 
-/// Runs the 1-click E2E onboarding flow: config/policy init, 1-time Ubuntu portal
+/// Runs the 1-click E2E onboarding flow: config/policy init, 1-time Wayland portal
 /// consent, multi-client MCP registration, and a self-test.
-pub async fn run_setup(paths: &AppPaths, config_only: bool, all_clients: bool) -> Result<()> {
+pub async fn run_setup(
+    paths: &AppPaths,
+    config_only: bool,
+    all_clients: bool,
+    custom_config_path: Option<PathBuf>,
+    profile: ServerProfile,
+) -> Result<()> {
     let state = paths.load_state()?;
     paths.save_state(&state)?;
 
@@ -28,7 +35,7 @@ pub async fn run_setup(paths: &AppPaths, config_only: bool, all_clients: bool) -
     println!("1/4 Config & policy ready: {}", paths.config_dir.display());
 
     if !config_only {
-        println!("2/4 Requesting 1-time Ubuntu RemoteDesktop + ScreenCast portal consent...");
+        println!("2/4 Requesting 1-time Wayland RemoteDesktop + ScreenCast portal consent...");
         match establish_portal_session(paths).await {
             Ok(handles) => {
                 println!(
@@ -39,7 +46,7 @@ pub async fn run_setup(paths: &AppPaths, config_only: bool, all_clients: bool) -
             Err(err) => {
                 println!("    Portal session skipped/unavailable on this host: {err}");
                 println!(
-                    "    Run `superpower-mcp setup` inside Ubuntu GNOME Wayland to save the 1-time restore_token."
+                    "    Run `superpower-mcp setup` inside your desktop Wayland session to save the 1-time restore_token."
                 );
             }
         }
@@ -50,7 +57,19 @@ pub async fn run_setup(paths: &AppPaths, config_only: bool, all_clients: bool) -
     println!("3/4 Registering superpower-mcp with MCP clients...");
     let home = std::env::var("HOME").context("HOME environment variable is not set")?;
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("superpower-mcp"));
-    let registered = register_clients(Path::new(&home), &exe, all_clients)?;
+    let serve_args = serve_args_for_profile(profile);
+    let mut registered = Vec::new();
+    if let Some(custom) = custom_config_path {
+        upsert_json_mcp_server(&custom, &exe.display().to_string(), &serve_args)?;
+        registered.push(custom);
+    } else {
+        registered.extend(register_clients(
+            Path::new(&home),
+            &exe,
+            all_clients,
+            &serve_args,
+        )?);
+    }
     for path in registered {
         println!("    Updated {}", path.display());
     }
@@ -71,33 +90,64 @@ pub async fn run_setup(paths: &AppPaths, config_only: bool, all_clients: bool) -
     Ok(())
 }
 
-fn register_clients(home: &Path, exe: &Path, all_clients: bool) -> Result<Vec<PathBuf>> {
+fn serve_args_for_profile(profile: ServerProfile) -> Vec<String> {
+    match profile {
+        ServerProfile::Full => vec!["serve".to_string()],
+        ServerProfile::Compact => vec![
+            "serve".to_string(),
+            "--profile".to_string(),
+            "compact".to_string(),
+        ],
+    }
+}
+
+fn register_clients(
+    home: &Path,
+    exe: &Path,
+    all_clients: bool,
+    serve_args: &[String],
+) -> Result<Vec<PathBuf>> {
     let mut updated = Vec::new();
     let exe_str = exe.display().to_string();
 
-    // Antigravity CLI (always register).
-    let agy_cfg = home.join(".gemini/config/mcp_config.json");
-    upsert_json_mcp_server(&agy_cfg, &exe_str)?;
-    updated.push(agy_cfg);
+    let json_clients: &[(&str, bool)] = &[
+        (".gemini/config/mcp_config.json", true), // Antigravity CLI
+        (".claude.json", false),                  // Claude Code
+        (".cursor/mcp.json", false),              // Cursor
+        (".config/Claude/claude_desktop_config.json", false), // Claude Desktop
+    ];
 
-    // Claude Code (~/.claude.json) if present or requested.
-    let claude_cfg = home.join(".claude.json");
-    if all_clients || claude_cfg.exists() {
-        upsert_json_mcp_server(&claude_cfg, &exe_str)?;
-        updated.push(claude_cfg);
+    for (rel, detect_parent) in json_clients {
+        let cfg = home.join(rel);
+        let present = cfg.exists() || (*detect_parent && cfg.parent().is_some_and(|p| p.exists()));
+        if all_clients || present {
+            upsert_json_mcp_server(&cfg, &exe_str, serve_args)?;
+            updated.push(cfg);
+        }
     }
 
     // Codex CLI (~/.codex/config.toml) if present or requested.
     let codex_cfg = home.join(".codex/config.toml");
-    if all_clients || codex_cfg.exists() {
-        upsert_codex_toml(&codex_cfg, &exe_str)?;
+    if all_clients || codex_cfg.exists() || codex_cfg.parent().is_some_and(|p| p.exists()) {
+        upsert_codex_toml(&codex_cfg, &exe_str, serve_args)?;
         updated.push(codex_cfg);
+    }
+
+    // If no known client directory existed yet, register Antigravity config by default.
+    if updated.is_empty() {
+        let agy_cfg = home.join(".gemini/config/mcp_config.json");
+        upsert_json_mcp_server(&agy_cfg, &exe_str, serve_args)?;
+        updated.push(agy_cfg);
     }
 
     Ok(updated)
 }
 
-pub fn upsert_json_mcp_server(config_path: &Path, exe_command: &str) -> Result<()> {
+pub fn upsert_json_mcp_server(
+    config_path: &Path,
+    exe_command: &str,
+    serve_args: &[String],
+) -> Result<()> {
     if let Some(parent) = config_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -117,7 +167,7 @@ pub fn upsert_json_mcp_server(config_path: &Path, exe_command: &str) -> Result<(
         "superpower-mcp".to_string(),
         serde_json::json!({
             "command": exe_command,
-            "args": ["serve"]
+            "args": serve_args
         }),
     );
 
@@ -126,16 +176,22 @@ pub fn upsert_json_mcp_server(config_path: &Path, exe_command: &str) -> Result<(
     Ok(())
 }
 
-pub fn upsert_codex_toml(config_path: &Path, exe_command: &str) -> Result<()> {
+pub fn upsert_codex_toml(
+    config_path: &Path,
+    exe_command: &str,
+    serve_args: &[String],
+) -> Result<()> {
     if let Some(parent) = config_path.parent() {
         fs::create_dir_all(parent)?;
     }
     let existing = fs::read_to_string(config_path).unwrap_or_default();
     let header = "[mcp_servers.superpower-mcp]";
-    let block = format!(
-        "{header}\ncommand = {:?}\nargs = [\"serve\"]\n",
-        exe_command
-    );
+    let args_toml = serve_args
+        .iter()
+        .map(|a| format!("{a:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let block = format!("{header}\ncommand = {exe_command:?}\nargs = [{args_toml}]\n");
 
     let updated = if let Some(start) = existing.find(header) {
         let rest = &existing[start + header.len()..];
@@ -178,7 +234,8 @@ mod tests {
         )
         .unwrap();
 
-        upsert_json_mcp_server(&cfg, "/usr/local/bin/superpower-mcp").unwrap();
+        let args = vec!["serve".to_string()];
+        upsert_json_mcp_server(&cfg, "/usr/local/bin/superpower-mcp", &args).unwrap();
         let parsed: Value = serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
         assert!(parsed["mcpServers"]["cutefish-computer-use"].is_object());
         assert_eq!(
@@ -196,8 +253,9 @@ mod tests {
         fs::create_dir_all(cfg.parent().unwrap()).unwrap();
         fs::write(&cfg, "model = \"gpt-5\"\n").unwrap();
 
-        upsert_codex_toml(&cfg, "/bin/superpower-mcp").unwrap();
-        upsert_codex_toml(&cfg, "/usr/bin/superpower-mcp").unwrap();
+        let args = vec!["serve".to_string()];
+        upsert_codex_toml(&cfg, "/bin/superpower-mcp", &args).unwrap();
+        upsert_codex_toml(&cfg, "/usr/bin/superpower-mcp", &args).unwrap();
 
         let text = fs::read_to_string(&cfg).unwrap();
         assert_eq!(text.matches("[mcp_servers.superpower-mcp]").count(), 1);

@@ -22,7 +22,7 @@ use crate::{
         },
         traits::{
             AppInfo, CapturedFrame, Clipboard, ImageFormat, InputDriver, MouseButton, Rect,
-            ScreenCapture, WindowInfo, WindowManager,
+            WindowInfo, WindowManager,
         },
         ubuntu::UbuntuBackend,
     },
@@ -32,36 +32,45 @@ use crate::{
         schema::{
             ActionsParams, ClickElementParams, ClickParams, DragParams, FindElementsParams,
             FindTextParams, GetUiTreeParams, HoldKeysParams, ListApplicationsParams,
-            MouseButtonParams, MovePointerParams, OpenApplicationParams, OpenParams,
-            PressKeysParams, ScreenshotParams, ScrollParams, SetClipboardParams,
+            ListWindowsParams, MouseButtonParams, MovePointerParams, OpenApplicationParams,
+            OpenParams, PressKeysParams, ScreenshotParams, ScrollParams, SetClipboardParams,
             SetWindowFrameParams, TypeIntoParams, TypeTextParams, WaitCondition, WaitForParams,
             WindowIdParams, ZoomParams,
         },
     },
     perception::{
-        atspi_tree::format_ui_tree,
+        atspi_tree::{filter_elements, format_ui_tree},
         image_codec::{downscale_to_max_width, upscale_nearest},
-        ocr::{OcrMatch, find_text_in_image},
-        som_overlay::{render_ruler_overlay, render_som_overlay},
+        ocr::{OcrMatch, OcrOptions, find_text_in_image_with_options},
+        som_overlay::{render_overlays, render_ruler_overlay},
     },
     status::StatusTracker,
 };
 
-const SERVER_INSTRUCTIONS: &str = "\
-Superpower Desktop MCP controls any Linux/Ubuntu Wayland app reliably and efficiently.
-1. Standard apps: prefer get_ui_tree / find_elements + click_element / type_into (low tokens, zero pixel guessing).
-2. Custom-canvas or non-accessible apps (Blender, CAD, editors, games): use press_keys shortcuts, find_text (local OCR) to locate labels, and zoom / screenshot for visual inspection.
-3. Multi-step workflows: batch steps with actions and wait_for (ui_idle / text_visible / window_open) instead of fixed sleeps.
-4. Pass target_window on type_text / press_keys when focus may have shifted.";
+const FULL_SERVER_INSTRUCTIONS: &str = "\
+Superpower Desktop MCP gives any LLM fast, reliable Linux desktop control.
+1. Coordinates: all click/move/zoom coordinates use native desktop pixels matching the screenshot pixel ruler (even when screenshots are downscaled via max_width).
+2. Standard apps: prefer list_windows + get_ui_tree / find_elements + click_element / type_into (low tokens, zero pixel guessing).
+3. Custom-canvas or non-accessible apps (Blender, CAD, editors, games): use press_keys shortcuts, find_text (OCR) to locate labels, and zoom / screenshot.
+4. Multi-step workflows: batch steps with actions and wait_for (screen_changed / ui_idle / text_visible / window_open) instead of fixed sleeps.
+5. Pass target_window on type_text / press_keys when focus may have shifted.";
+
+const COMPACT_SERVER_INSTRUCTIONS: &str = "\
+Superpower Desktop MCP (compact universal profile):
+1. Coordinates: click/zoom always use native desktop pixels matching the ruler numbers on screenshots.
+2. Standard apps: use list_windows + get_ui_tree + click_element / type_into.
+3. Visual/canvas apps: use find_text (OCR), zoom, press_keys, and click with verify_changed=true.
+4. Batch multi-step sequences with actions and wait_for (screen_changed / ui_idle / text_visible).";
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct HealthStatus {
     pub server: String,
     pub version: String,
-    pub milestone: String,
+    pub profile: String,
     pub session_type: String,
     pub desktop: String,
     pub config_dir: String,
+    pub runtime_dir: String,
     pub has_restore_token: bool,
     pub portal_connected: bool,
     pub paused_by_user: bool,
@@ -75,7 +84,7 @@ pub enum ServerProfile {
     /// Full 29-tool surface.
     #[default]
     Full,
-    /// Low-token 11-tool core profile optimized for small/distilled local LLMs.
+    /// Low-token 15-tool universal core profile optimized for small/distilled local LLMs.
     Compact,
 }
 
@@ -88,10 +97,38 @@ const COMPACT_TOOLS: &[&str] = &[
     "press_keys",
     "scroll",
     "open_application",
-    "find_text",
+    "list_windows",
     "get_ui_tree",
+    "click_element",
+    "type_into",
+    "find_text",
+    "wait_for",
     "actions",
 ];
+
+#[derive(Debug)]
+pub(crate) struct RenderedFrame {
+    pub frame: CapturedFrame,
+    pub desktop_width: u32,
+    pub desktop_height: u32,
+    pub coord_scale: f64,
+}
+
+impl RenderedFrame {
+    pub fn meta_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "width": self.frame.width,
+            "height": self.frame.height,
+            "desktop_width": self.desktop_width,
+            "desktop_height": self.desktop_height,
+            "coord_scale": (self.coord_scale * 10000.0).round() / 10000.0,
+            "coordinate_space": "desktop_pixels",
+            "mime_type": self.frame.mime_type,
+            "changed": self.frame.changed,
+            "source": self.frame.source,
+        })
+    }
+}
 
 struct ToolActivityGuard {
     status: Arc<StatusTracker>,
@@ -118,6 +155,7 @@ impl Drop for ToolActivityGuard {
 #[derive(Clone)]
 pub struct SuperpowerServer {
     paths: AppPaths,
+    profile: ServerProfile,
     backend: UbuntuBackend,
     status: Arc<StatusTracker>,
     tool_router: ToolRouter<Self>,
@@ -149,35 +187,37 @@ impl SuperpowerServer {
         }
         Self {
             paths,
+            profile,
             backend,
             status,
             tool_router,
         }
     }
 
-    fn frame_to_result(frame: CapturedFrame, extra_text: Option<String>) -> CallToolResult {
-        let meta = serde_json::json!({
-            "width": frame.width,
-            "height": frame.height,
-            "mime_type": frame.mime_type,
-            "changed": frame.changed,
-            "source": frame.source,
-        });
+    fn frame_to_result(rendered: RenderedFrame, extra_text: Option<String>) -> CallToolResult {
+        let meta = rendered.meta_json();
         let text = match extra_text {
             Some(extra) => format!("{meta}\n{extra}"),
             None => meta.to_string(),
         };
-        let encoded = BASE64.encode(&frame.bytes);
+        let encoded = BASE64.encode(&rendered.frame.bytes);
         CallToolResult::success(vec![
             ContentBlock::text(text),
-            ContentBlock::image(encoded, frame.mime_type),
+            ContentBlock::image(encoded, rendered.frame.mime_type),
         ])
+    }
+
+    pub(crate) async fn snapshot_current_hash(&self) -> u64 {
+        let Ok((capture, _)) = self.backend.ensure_session().await else {
+            return 0;
+        };
+        capture.capture_frame_hash().await.unwrap_or(0)
     }
 
     pub(crate) async fn exec_screenshot(
         &self,
         params: ScreenshotParams,
-    ) -> Result<(Option<CapturedFrame>, String), ErrorData> {
+    ) -> Result<(Option<RenderedFrame>, String), ErrorData> {
         let _activity = ToolActivityGuard::start(&self.status, "screenshot");
         if let Some(delay) = params.delay {
             tokio::time::sleep(Duration::from_secs_f64(delay.clamp(0.0, 30.0))).await;
@@ -206,68 +246,106 @@ impl SuperpowerServer {
             let elements = if draw_som {
                 self.backend
                     .inspector()
-                    .inspect_tree(None, None, true)
+                    .inspect_tree_with_options(
+                        None,
+                        None,
+                        None,
+                        true,
+                        policy.atspi_max_nodes,
+                        policy.atspi_timeout_ms,
+                    )
                     .await
                     .unwrap_or_default()
             } else {
                 Vec::new()
             };
             let mut elements_for_overlay = elements.clone();
-            for el in &mut elements_for_overlay {
-                let mut scaled = self.backend.logical_rect_to_screenshot(el.bounds).await;
-                if let Some(r) = params.region {
-                    scaled.x -= r.x;
-                    scaled.y -= r.y;
+            if !elements_for_overlay.is_empty() {
+                let logical_rects: Vec<Rect> =
+                    elements_for_overlay.iter().map(|e| e.bounds).collect();
+                let phys_rects = self
+                    .backend
+                    .logical_rects_to_screenshot(&logical_rects)
+                    .await;
+                for (el, scaled) in elements_for_overlay.iter_mut().zip(phys_rects) {
+                    el.bounds = scaled;
                 }
-                el.bounds = scaled;
             }
             let origin_x = params.region.map_or(0, |r| r.x.max(0));
             let origin_y = params.region.map_or(0, |r| r.y.max(0));
             let cursor_px = if draw_ruler {
-                self.current_cursor_screenshot_px().await
+                self.backend.known_cursor_screenshot_px().await
             } else {
                 None
             };
-            let frame = capture
-                .capture_with_overlay(params.region, fmt, move |img| {
-                    let mut out = if draw_som {
-                        render_som_overlay(img, &elements_for_overlay)
+            let (frame, desktop_w, desktop_h) = capture
+                .capture_with_overlay(params.region, fmt, policy.jpeg_quality, move |img| {
+                    let (base, coord_scale) = if max_width > 0 {
+                        downscale_to_max_width(img, max_width)
                     } else {
-                        img.clone()
+                        (img.clone(), 1.0)
                     };
-                    let mut coord_scale = 1.0;
-                    if max_width > 0 {
-                        let (resized, ratio) = downscale_to_max_width(&out, max_width);
-                        out = resized;
-                        coord_scale = ratio;
+                    if draw_som || draw_ruler {
+                        render_overlays(
+                            &base,
+                            draw_som.then_some(elements_for_overlay.as_slice()),
+                            draw_ruler,
+                            origin_x,
+                            origin_y,
+                            coord_scale,
+                            cursor_px,
+                        )
+                    } else {
+                        base
                     }
-                    if draw_ruler {
-                        out =
-                            render_ruler_overlay(&out, origin_x, origin_y, coord_scale, cursor_px);
-                    }
-                    out
                 })
                 .await?;
+            let effective_w = params
+                .region
+                .map_or(desktop_w, |r| r.width.min(desktop_w.max(1)));
+            let coord_scale = if effective_w > 0 {
+                f64::from(frame.width) / f64::from(effective_w)
+            } else {
+                1.0
+            };
             let summary = if draw_som {
                 format_ui_tree(&elements)
             } else {
                 format!(
-                    "{}x{} ({}, ruler={draw_ruler})",
-                    frame.width, frame.height, frame.source
+                    "{}x{} (desktop {}x{}, {}, ruler={draw_ruler})",
+                    frame.width, frame.height, desktop_w, desktop_h, frame.source
                 )
             };
-            return Ok((Some(frame), summary));
+            return Ok((
+                Some(RenderedFrame {
+                    frame,
+                    desktop_width: desktop_w,
+                    desktop_height: desktop_h,
+                    coord_scale,
+                }),
+                summary,
+            ));
         }
 
-        let frame = match params.region {
-            Some(region) => capture.capture_region(region, fmt).await?,
-            None => capture.capture_full(fmt).await?,
-        };
-        let summary = format!("{}x{} ({})", frame.width, frame.height, frame.source);
-        Ok((Some(frame), summary))
+        let (frame, desktop_w, desktop_h) = capture
+            .capture_with_overlay(params.region, fmt, policy.jpeg_quality, |img| img.clone())
+            .await?;
+        let summary = format!(
+            "{}x{} (desktop {}x{}, {})",
+            frame.width, frame.height, desktop_w, desktop_h, frame.source
+        );
+        Ok((
+            Some(RenderedFrame {
+                frame,
+                desktop_width: desktop_w,
+                desktop_height: desktop_h,
+                coord_scale: 1.0,
+            }),
+            summary,
+        ))
     }
 
-    pub(crate) async fn exec_zoom(&self, params: ZoomParams) -> Result<CapturedFrame, ErrorData> {
+    pub(crate) async fn exec_zoom(&self, params: ZoomParams) -> Result<RenderedFrame, ErrorData> {
         let _activity = ToolActivityGuard::start(
             &self.status,
             format!(
@@ -276,48 +354,39 @@ impl SuperpowerServer {
             ),
         );
         let (capture, _) = self.backend.ensure_session().await?;
+        let policy = self.backend.policy();
         let fmt = params.format.unwrap_or(ImageFormat::Png);
         let scale = params.scale.unwrap_or(1).clamp(1, 4);
-        let draw_ruler = params.ruler.unwrap_or(self.backend.policy().default_ruler);
+        let draw_ruler = params.ruler.unwrap_or(policy.default_ruler);
         let region = Rect {
             x: params.x,
             y: params.y,
             width: params.width,
             height: params.height,
         };
-        if scale > 1 || draw_ruler {
-            let origin_x = region.x.max(0);
-            let origin_y = region.y.max(0);
-            let cursor_px = if draw_ruler {
-                self.current_cursor_screenshot_px().await
-            } else {
-                None
-            };
-            return Ok(capture
-                .capture_with_overlay(Some(region), fmt, move |img| {
-                    let scaled = upscale_nearest(img, scale);
-                    if draw_ruler {
-                        render_ruler_overlay(
-                            &scaled,
-                            origin_x,
-                            origin_y,
-                            f64::from(scale),
-                            cursor_px,
-                        )
-                    } else {
-                        scaled
-                    }
-                })
-                .await?);
-        }
-        let frame = capture.capture_region(region, fmt).await?;
-        Ok(frame)
-    }
-
-    async fn current_cursor_screenshot_px(&self) -> Option<(f64, f64)> {
-        let (_, input) = self.backend.ensure_session().await.ok()?;
-        let (lx, ly) = input.cursor_position().await.ok()?;
-        Some(self.backend.logical_to_screenshot(lx, ly).await)
+        let origin_x = region.x.max(0);
+        let origin_y = region.y.max(0);
+        let cursor_px = if draw_ruler {
+            self.backend.known_cursor_screenshot_px().await
+        } else {
+            None
+        };
+        let (frame, desktop_w, desktop_h) = capture
+            .capture_with_overlay(Some(region), fmt, policy.jpeg_quality, move |img| {
+                let scaled = upscale_nearest(img, scale);
+                if draw_ruler {
+                    render_ruler_overlay(&scaled, origin_x, origin_y, f64::from(scale), cursor_px)
+                } else {
+                    scaled
+                }
+            })
+            .await?;
+        Ok(RenderedFrame {
+            frame,
+            desktop_width: desktop_w,
+            desktop_height: desktop_h,
+            coord_scale: f64::from(scale),
+        })
     }
 
     async fn snapshot_hash_if(&self, enabled: Option<bool>) -> Option<u64> {
@@ -336,18 +405,27 @@ impl SuperpowerServer {
         let Some(prev) = before_hash else {
             return Ok(None);
         };
-        tokio::time::sleep(Duration::from_millis(180)).await;
+        let timing = self.backend.policy().input_timing;
+        let poll = Duration::from_millis(timing.verify_poll_ms.clamp(20, 500));
+        let deadline = tokio::time::Instant::now()
+            + Duration::from_millis(timing.verify_timeout_ms.clamp(100, 5_000));
         let (capture, _) = self.backend.ensure_session().await?;
-        let after = capture.capture_frame_hash().await?;
-        if after == prev {
-            return Err(ErrorData::internal_error(
-                format!(
-                    "{action_label}: screen pixels did not change (target missed or window unfocused)"
-                ),
-                None,
-            ));
+        loop {
+            tokio::time::sleep(poll).await;
+            let after = capture.capture_frame_hash().await?;
+            if after != prev {
+                return Ok(Some(true));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(ErrorData::internal_error(
+                    format!(
+                        "{action_label}: screen pixels did not change within {}ms (target missed or window unfocused; try screenshot/zoom or find_text)",
+                        timing.verify_timeout_ms
+                    ),
+                    None,
+                ));
+            }
         }
-        Ok(Some(true))
     }
 
     pub(crate) async fn exec_click(&self, params: ClickParams) -> Result<String, ErrorData> {
@@ -356,9 +434,10 @@ impl SuperpowerServer {
             format!("click({}, {})", params.x.round(), params.y.round()),
         );
         self.backend.guard_mutation().await?;
-        let before = self.snapshot_hash_if(params.verify_changed).await;
         let (_, input) = self.backend.ensure_session().await?;
         let (lx, ly) = self.backend.screenshot_to_logical(params.x, params.y).await;
+        self.backend.guard_pointer_target(lx, ly).await?;
+        let before = self.snapshot_hash_if(params.verify_changed).await;
         let button = params.button.unwrap_or(MouseButton::Left);
         let count = params.count.unwrap_or(1).clamp(1, 3);
         let mods = params.modifiers.unwrap_or_default();
@@ -404,6 +483,7 @@ impl SuperpowerServer {
     }
 
     pub(crate) async fn exec_drag(&self, params: DragParams) -> Result<String, ErrorData> {
+        let _activity = ToolActivityGuard::start(&self.status, "drag");
         self.backend.guard_mutation().await?;
         let (_, input) = self.backend.ensure_session().await?;
         let (sx, sy) = self
@@ -414,6 +494,7 @@ impl SuperpowerServer {
             .backend
             .screenshot_to_logical(params.end_x, params.end_y)
             .await;
+        self.backend.guard_pointer_target(sx, sy).await?;
         let button = params.button.unwrap_or(MouseButton::Left);
         input.drag(sx, sy, ex, ey, button).await?;
         Ok(format!(
@@ -430,7 +511,11 @@ impl SuperpowerServer {
         let (_, input) = self.backend.ensure_session().await?;
         let button = params.button.unwrap_or(MouseButton::Left);
         let pos = match params.x.zip(params.y) {
-            Some((x, y)) => Some(self.backend.screenshot_to_logical(x, y).await),
+            Some((x, y)) => {
+                let (lx, ly) = self.backend.screenshot_to_logical(x, y).await;
+                self.backend.guard_pointer_target(lx, ly).await?;
+                Some((lx, ly))
+            }
             None => None,
         };
         input.mouse_down(button, pos).await?;
@@ -453,6 +538,7 @@ impl SuperpowerServer {
     }
 
     pub(crate) async fn exec_scroll(&self, params: ScrollParams) -> Result<String, ErrorData> {
+        let _activity = ToolActivityGuard::start(&self.status, "scroll");
         self.backend.guard_mutation().await?;
         let (_, input) = self.backend.ensure_session().await?;
         let pos = match params.x.zip(params.y) {
@@ -472,10 +558,14 @@ impl SuperpowerServer {
     pub(crate) async fn exec_type_text(&self, params: TypeTextParams) -> Result<String, ErrorData> {
         let _activity = ToolActivityGuard::start(&self.status, "type_text");
         self.backend.guard_mutation().await?;
-        if let Some(win_id) = params.target_window {
-            self.backend.windows().ensure_focused(win_id).await?;
-        }
-        self.backend.guard_focused_window().await?;
+        let prefetched = if let Some(win_id) = params.target_window {
+            Some(self.backend.windows().ensure_focused(win_id).await?)
+        } else {
+            None
+        };
+        self.backend
+            .guard_focused_window_with(prefetched.as_deref())
+            .await?;
         let before = self.snapshot_hash_if(params.verify_changed).await;
         let (_, input) = self.backend.ensure_session().await?;
         let human_like = params
@@ -496,10 +586,14 @@ impl SuperpowerServer {
         let _activity =
             ToolActivityGuard::start(&self.status, format!("press_keys({})", params.keys));
         self.backend.guard_mutation().await?;
-        if let Some(win_id) = params.target_window {
-            self.backend.windows().ensure_focused(win_id).await?;
-        }
-        self.backend.guard_focused_window().await?;
+        let prefetched = if let Some(win_id) = params.target_window {
+            Some(self.backend.windows().ensure_focused(win_id).await?)
+        } else {
+            None
+        };
+        self.backend
+            .guard_focused_window_with(prefetched.as_deref())
+            .await?;
         let before = self.snapshot_hash_if(params.verify_changed).await;
         let (_, input) = self.backend.ensure_session().await?;
         let repeat = params.repeat.unwrap_or(1).clamp(1, 50);
@@ -516,15 +610,20 @@ impl SuperpowerServer {
     }
 
     pub(crate) async fn exec_hold_keys(&self, params: HoldKeysParams) -> Result<String, ErrorData> {
+        let _activity =
+            ToolActivityGuard::start(&self.status, format!("hold_keys({})", params.keys));
         self.backend.guard_mutation().await?;
         self.backend.guard_focused_window().await?;
         let (_, input) = self.backend.ensure_session().await?;
-        input.hold_keys(&params.keys, params.seconds).await?;
-        Ok(format!(
-            "Held {} for {:.2}s",
-            params.keys,
-            params.seconds.clamp(0.0, 10.0)
-        ))
+        let max_secs = self.backend.policy().input_timing.max_hold_secs.max(1) as f64;
+        let clamped = params.seconds.clamp(0.0, max_secs);
+        input.hold_keys(&params.keys, clamped).await?;
+        Ok(format!("Held {} for {:.2}s", params.keys, clamped))
+    }
+
+    pub(crate) async fn exec_get_clipboard(&self) -> Result<String, ErrorData> {
+        let _ = self.backend.ensure_session().await;
+        Ok(self.backend.clipboard().get_text().await?)
     }
 
     pub(crate) async fn exec_set_clipboard(
@@ -535,6 +634,36 @@ impl SuperpowerServer {
         let _ = self.backend.ensure_session().await;
         self.backend.clipboard().set_text(&params.text).await?;
         Ok("Clipboard updated".to_string())
+    }
+
+    pub(crate) async fn exec_list_windows(
+        &self,
+        params: ListWindowsParams,
+    ) -> Result<String, ErrorData> {
+        let windows = self.backend.list_windows().await?;
+        if params.compact.unwrap_or(false) {
+            if windows.is_empty() {
+                return Ok("No open desktop windows reported".to_string());
+            }
+            let lines: Vec<String> = windows
+                .iter()
+                .map(|w| {
+                    let focus = if w.is_focused { "*" } else { " " };
+                    format!(
+                        "{focus}{} [{}] {:?} ({},{} {}x{})",
+                        w.id,
+                        w.app_id,
+                        w.title,
+                        w.frame.x,
+                        w.frame.y,
+                        w.frame.width,
+                        w.frame.height
+                    )
+                })
+                .collect();
+            return Ok(lines.join("\n"));
+        }
+        serde_json::to_string(&windows).map_err(|e| ErrorData::internal_error(e.to_string(), None))
     }
 
     pub(crate) async fn exec_activate_window(
@@ -549,10 +678,138 @@ impl SuperpowerServer {
         Ok(format!("Activated window {}", params.window))
     }
 
+    pub(crate) async fn exec_open_application(
+        &self,
+        params: OpenApplicationParams,
+    ) -> Result<String, ErrorData> {
+        let _activity =
+            ToolActivityGuard::start(&self.status, format!("open_application({})", params.name));
+        self.backend.guard_mutation().await?;
+        let apps = tokio::task::spawn_blocking(scan_applications)
+            .await
+            .map_err(|e| ErrorData::internal_error(format!("app scan panicked: {e}"), None))?;
+        let app = find_application(&apps, &params.name).ok_or_else(|| {
+            let hints = suggest_applications(&apps, &params.name);
+            let hint_msg = if hints.is_empty() {
+                String::new()
+            } else {
+                format!(" (did you mean: {}?)", hints.join(", "))
+            };
+            ErrorData::invalid_params(
+                format!("application '{}' not found{hint_msg}", params.name),
+                None,
+            )
+        })?;
+
+        let before_windows = self.backend.list_windows().await.unwrap_or_default();
+        let before_ids: std::collections::HashSet<u64> =
+            before_windows.iter().map(|w| w.id).collect();
+        let app_name_l = app.name.to_lowercase();
+        let app_id_l = app.id.to_lowercase();
+
+        launch_application(app).await?;
+
+        let mut matched_window = None;
+        if params.wait.unwrap_or(true) {
+            for attempt in 0..15 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if let Ok(windows) = self.backend.list_windows().await {
+                    if let Some(found) = windows
+                        .iter()
+                        .find(|w| !before_ids.contains(&w.id) && !w.title.is_empty())
+                    {
+                        matched_window = Some(found.clone());
+                        break;
+                    }
+                    // Single-instance apps (Chrome/VS Code/Firefox) focus an existing window instead of creating a new ID.
+                    if attempt >= 2
+                        && let Some(focused) = windows.iter().find(|w| {
+                            w.is_focused
+                                && (w.app_id.to_lowercase().contains(&app_name_l)
+                                    || w.app_id.to_lowercase().contains(&app_id_l)
+                                    || w.title.to_lowercase().contains(&app_name_l))
+                        })
+                    {
+                        matched_window = Some(focused.clone());
+                        break;
+                    }
+                }
+            }
+        }
+
+        let payload = serde_json::json!({
+            "launched": { "id": app.id, "name": app.name },
+            "window": matched_window,
+        });
+        Ok(payload.to_string())
+    }
+
+    pub(crate) async fn exec_open(&self, params: OpenParams) -> Result<String, ErrorData> {
+        let _activity = ToolActivityGuard::start(&self.status, "open");
+        self.backend.guard_mutation().await?;
+        let opened = open_target(&params.target).await?;
+        Ok(format!("Opened {opened}"))
+    }
+
+    pub(crate) async fn exec_get_ui_tree(
+        &self,
+        params: GetUiTreeParams,
+    ) -> Result<String, ErrorData> {
+        let _activity = ToolActivityGuard::start(&self.status, "get_ui_tree");
+        let policy = self.backend.policy();
+        let interactive_only = params.interactive_only.unwrap_or(true);
+        let hint = match params.window {
+            Some(id) => self.backend.window_hint(id).await,
+            None => None,
+        };
+        let elements = self
+            .backend
+            .inspector()
+            .inspect_tree_with_options(
+                params.window,
+                hint.as_ref(),
+                params.max_depth,
+                interactive_only,
+                policy.atspi_max_nodes,
+                policy.atspi_timeout_ms,
+            )
+            .await?;
+        Ok(format_ui_tree(&elements))
+    }
+
+    pub(crate) async fn exec_find_elements(
+        &self,
+        params: FindElementsParams,
+    ) -> Result<String, ErrorData> {
+        let _activity = ToolActivityGuard::start(&self.status, "find_elements");
+        let policy = self.backend.policy();
+        let hint = match params.window {
+            Some(id) => self.backend.window_hint(id).await,
+            None => None,
+        };
+        let matches = self
+            .backend
+            .inspector()
+            .find_elements(
+                &params.query,
+                params.role.as_deref(),
+                params.window,
+                hint.as_ref(),
+                policy.atspi_max_nodes,
+                policy.atspi_timeout_ms,
+            )
+            .await?;
+        Ok(format_ui_tree(&matches))
+    }
+
     pub(crate) async fn exec_click_element(
         &self,
         params: ClickElementParams,
     ) -> Result<String, ErrorData> {
+        let _activity = ToolActivityGuard::start(
+            &self.status,
+            format!("click_element({})", params.element_id),
+        );
         self.backend.guard_mutation().await?;
         let el = self
             .backend
@@ -569,8 +826,15 @@ impl SuperpowerServer {
                 )
             })?;
 
-        let _ = self.backend.windows().ensure_focused(el.window_id).await;
-        self.backend.guard_focused_window().await?;
+        let prefetched = self
+            .backend
+            .windows()
+            .ensure_focused(el.window_id)
+            .await
+            .ok();
+        self.backend
+            .guard_focused_window_with(prefetched.as_deref())
+            .await?;
         let button = params.button.unwrap_or(MouseButton::Left);
         let count = params.count.unwrap_or(1).clamp(1, 3);
 
@@ -587,8 +851,12 @@ impl SuperpowerServer {
         }
 
         let (cx, cy) = el.center();
+        self.backend.guard_pointer_target(cx, cy).await?;
         let (_, input) = self.backend.ensure_session().await?;
-        input.click(cx, cy, button, count, &[]).await?;
+        let human_like = self.backend.policy().default_human_like;
+        input
+            .click_with_mode(cx, cy, button, count, &[], human_like)
+            .await?;
         Ok(format!(
             "Clicked {} [{}] {:?} at ({:.0}, {:.0})",
             el.id, el.role, el.name, cx, cy
@@ -596,6 +864,8 @@ impl SuperpowerServer {
     }
 
     pub(crate) async fn exec_type_into(&self, params: TypeIntoParams) -> Result<String, ErrorData> {
+        let _activity =
+            ToolActivityGuard::start(&self.status, format!("type_into({})", params.element_id));
         self.backend.guard_mutation().await?;
         let el = self
             .backend
@@ -613,18 +883,23 @@ impl SuperpowerServer {
             })?;
 
         self.backend.guard_element_typing(&el)?;
-        let _ = self.backend.windows().ensure_focused(el.window_id).await;
-        self.backend.guard_focused_window().await?;
+        let prefetched = self.backend.windows().ensure_focused(el.window_id).await?;
+        self.backend
+            .guard_focused_window_with(Some(&prefetched))
+            .await?;
         let (_, input) = self.backend.ensure_session().await?;
         let (cx, cy) = el.center();
-        input.click(cx, cy, MouseButton::Left, 1, &[]).await?;
+        let human_like = self.backend.policy().default_human_like;
+        input
+            .click_with_mode(cx, cy, MouseButton::Left, 1, &[], human_like)
+            .await?;
         tokio::time::sleep(Duration::from_millis(60)).await;
 
         if params.clear.unwrap_or(false) {
             input.press_keys("ctrl+a", 1).await?;
             input.press_keys("BackSpace", 1).await?;
         }
-        input.type_text(&params.text).await?;
+        input.type_text_with_mode(&params.text, human_like).await?;
         if params.submit.unwrap_or(false) {
             input.press_keys("Return", 1).await?;
         }
@@ -635,23 +910,35 @@ impl SuperpowerServer {
         &self,
         params: FindTextParams,
     ) -> Result<Vec<OcrMatch>, ErrorData> {
+        let _activity = ToolActivityGuard::start(&self.status, "find_text");
         let (capture, _) = self.backend.ensure_session().await?;
         let region = match (params.region, params.window) {
             (Some(r), _) => Some(r),
             (None, Some(win_id)) => {
-                let windows = self.backend.windows().list_windows().await?;
-                match windows
+                let windows = self.backend.list_windows().await?;
+                let win = windows
                     .into_iter()
                     .find(|w| w.id == win_id && w.frame.width > 0 && w.frame.height > 0)
-                {
-                    Some(w) => Some(self.backend.logical_rect_to_screenshot(w.frame).await),
-                    None => None,
-                }
+                    .ok_or_else(|| {
+                        ErrorData::invalid_params(
+                            format!(
+                                "window {win_id} not found or has empty bounds; call list_windows or omit window to scan full desktop"
+                            ),
+                            None,
+                        )
+                    })?;
+                Some(self.backend.logical_rect_to_screenshot(win.frame).await)
             }
             (None, None) => None,
         };
         let (img, ox, oy, _) = capture.capture_raw(region).await?;
-        let matches = find_text_in_image(&img, &params.query, ox, oy).await?;
+        let policy = self.backend.policy();
+        let opts = OcrOptions {
+            lang: policy.ocr_lang,
+            min_confidence: policy.ocr_min_confidence,
+            timeout_ms: policy.ocr_timeout_ms,
+        };
+        let matches = find_text_in_image_with_options(img, &params.query, ox, oy, &opts).await?;
         Ok(matches)
     }
 
@@ -660,14 +947,29 @@ impl SuperpowerServer {
         query: &str,
         window: Option<u64>,
     ) -> Result<Vec<crate::perception::atspi_tree::UiElement>, ErrorData> {
-        Ok(self
+        let policy = self.backend.policy();
+        let hint = match window {
+            Some(id) => self.backend.window_hint(id).await,
+            None => None,
+        };
+        // Include non-interactive labels/headings so semantic assertions don't fall back to OCR unnecessarily.
+        let elements = self
             .backend
             .inspector()
-            .find_elements(query, None, window)
-            .await?)
+            .inspect_tree_with_options(
+                window,
+                hint.as_ref(),
+                None,
+                false,
+                policy.atspi_max_nodes,
+                policy.atspi_timeout_ms,
+            )
+            .await?;
+        Ok(filter_elements(&elements, query, None))
     }
 
     pub(crate) async fn exec_wait_for(&self, params: WaitForParams) -> Result<String, ErrorData> {
+        let _activity = ToolActivityGuard::start(&self.status, "wait_for");
         let timeout_ms = params.timeout_ms.unwrap_or(5_000).clamp(100, 30_000);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
 
@@ -687,10 +989,13 @@ impl SuperpowerServer {
             WaitCondition::WindowOpen => {
                 let query = required_value(&params.value, "window_open")?.to_lowercase();
                 loop {
-                    if let Ok(windows) = self.backend.windows().list_windows().await
+                    if let Ok(windows) = self.backend.list_windows().await
                         && let Some(win) = find_matching_window(&windows, &query)
                     {
-                        return Ok(serde_json::to_string(&win).unwrap_or(win.title));
+                        return Ok(format!(
+                            "Window {} [{}] {:?} open (focused={})",
+                            win.id, win.app_id, win.title, win.is_focused
+                        ));
                     }
                     if tokio::time::Instant::now() >= deadline {
                         return Err(ErrorData::internal_error(
@@ -704,7 +1009,7 @@ impl SuperpowerServer {
             WaitCondition::WindowFocused => {
                 let query = required_value(&params.value, "window_focused")?.to_lowercase();
                 loop {
-                    if let Ok(windows) = self.backend.windows().list_windows().await
+                    if let Ok(windows) = self.backend.list_windows().await
                         && let Some(win) = find_matching_window(&windows, &query)
                         && win.is_focused
                     {
@@ -721,11 +1026,23 @@ impl SuperpowerServer {
             }
             WaitCondition::ElementVisible => {
                 let query = required_value(&params.value, "element_visible")?.to_string();
+                let policy = self.backend.policy();
+                let hint = match params.window {
+                    Some(id) => self.backend.window_hint(id).await,
+                    None => None,
+                };
                 loop {
                     if let Ok(matches) = self
                         .backend
                         .inspector()
-                        .find_elements(&query, None, params.window)
+                        .find_elements(
+                            &query,
+                            None,
+                            params.window,
+                            hint.as_ref(),
+                            policy.atspi_max_nodes,
+                            policy.atspi_timeout_ms,
+                        )
                         .await
                         && !matches.is_empty()
                     {
@@ -753,8 +1070,20 @@ impl SuperpowerServer {
                         .await
                         && !matches.is_empty()
                     {
-                        let json = serde_json::to_string(&matches).unwrap_or_default();
-                        return Ok(json);
+                        let lines: Vec<String> = matches
+                            .iter()
+                            .take(5)
+                            .map(|m| {
+                                format!(
+                                    "{:?} @({:.0}, {:.0}) [{}%]",
+                                    m.text,
+                                    m.center_x,
+                                    m.center_y,
+                                    m.confidence.round()
+                                )
+                            })
+                            .collect();
+                        return Ok(lines.join("\n"));
                     }
                     if tokio::time::Instant::now() >= deadline {
                         return Err(ErrorData::internal_error(
@@ -812,11 +1141,11 @@ impl SuperpowerServer {
     }
 
     pub(crate) async fn exec_assert_focused(&self, target: &str) -> Result<String, ErrorData> {
-        let windows = self.backend.windows().list_windows().await?;
+        let windows = self.backend.list_windows().await?;
         if windows.is_empty() {
             return Err(ErrorData::internal_error(
                 format!(
-                    "assertion failed: cannot verify focus on '{target}' because no windows were reported (enable GNOME Window Calls extension or AT-SPI2 toolkit-accessibility)"
+                    "assertion failed: cannot verify focus on '{target}' because no windows were reported (ensure AT-SPI2 toolkit-accessibility is enabled)"
                 ),
                 None,
             ));
@@ -840,11 +1169,11 @@ impl SuperpowerServer {
     }
 
     pub(crate) async fn exec_assert_window_open(&self, target: &str) -> Result<String, ErrorData> {
-        let windows = self.backend.windows().list_windows().await?;
+        let windows = self.backend.list_windows().await?;
         if windows.is_empty() {
             return Err(ErrorData::internal_error(
                 format!(
-                    "assertion failed: cannot verify window '{target}' because no windows were reported (enable GNOME Window Calls extension or AT-SPI2 toolkit-accessibility)"
+                    "assertion failed: cannot verify window '{target}' because no windows were reported (ensure AT-SPI2 toolkit-accessibility is enabled)"
                 ),
                 None,
             ));
@@ -897,32 +1226,34 @@ impl SuperpowerServer {
             .and_then(|s| s.restore_token)
             .is_some();
 
+        let mut capabilities_ready = vec![
+            "stdio_mcp".into(),
+            "screen_capture".into(),
+            "libei_input".into(),
+            "atspi_semantic_tree".into(),
+            "batch_actions".into(),
+            "safety_guardrails".into(),
+        ];
+        if has_restore_token {
+            capabilities_ready.push("portal_persistence".into());
+        }
+
         let status = HealthStatus {
             server: env!("CARGO_PKG_NAME").to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
-            milestone: "v1.0 (ready)".to_string(),
+            profile: match self.profile {
+                ServerProfile::Full => "full".to_string(),
+                ServerProfile::Compact => "compact".to_string(),
+            },
             session_type: std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".into()),
             desktop: std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| "unknown".into()),
             config_dir: self.paths.config_dir.display().to_string(),
+            runtime_dir: self.paths.runtime_dir.display().to_string(),
             has_restore_token,
             portal_connected: self.backend.is_connected().await,
             paused_by_user: self.backend.is_paused().await,
             read_only_policy: self.backend.policy().read_only,
-            capabilities_ready: vec![
-                "stdio_mcp".into(),
-                "persistent_state_store".into(),
-                "ubuntu_portal_persistence".into(),
-                "screen_capture".into(),
-                "libei_input_driver".into(),
-                "app_and_window_manager".into(),
-                "clipboard_read_write".into(),
-                "atspi_semantic_tree".into(),
-                "focus_guards_and_som".into(),
-                "local_ocr_find_text".into(),
-                "smart_waits_and_batch_actions".into(),
-                "safety_guardrails_and_human_override".into(),
-                "e2e_packaging".into(),
-            ],
+            capabilities_ready,
             capabilities_pending: Vec::new(),
         };
         Json(status)
@@ -930,35 +1261,35 @@ impl SuperpowerServer {
 
     #[tool(
         name = "screenshot",
-        description = "Capture the full desktop or a cropped region, with pixel ruler (default on), optional SoM (annotate=true), max_width scaling, and skip_if_unchanged."
+        description = "Capture the full desktop or a cropped region, with desktop-pixel ruler (default on), optional SoM (annotate=true), max_width scaling, and skip_if_unchanged."
     )]
     async fn screenshot(
         &self,
         Parameters(params): Parameters<ScreenshotParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let annotate = params.annotate.unwrap_or(false);
-        let (maybe_frame, summary) = self.exec_screenshot(params).await?;
-        match maybe_frame {
-            Some(frame) => Ok(Self::frame_to_result(frame, annotate.then_some(summary))),
+        let (maybe_rendered, summary) = self.exec_screenshot(params).await?;
+        match maybe_rendered {
+            Some(rendered) => Ok(Self::frame_to_result(rendered, annotate.then_some(summary))),
             None => Ok(CallToolResult::success(vec![ContentBlock::text(summary)])),
         }
     }
 
     #[tool(
         name = "zoom",
-        description = "Capture a cropped region of the desktop at full resolution to inspect small text or dense UIs."
+        description = "Capture a cropped desktop region at 1x-4x resolution with optional desktop-pixel ruler to inspect small text or dense UIs."
     )]
     async fn zoom(
         &self,
         Parameters(params): Parameters<ZoomParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let frame = self.exec_zoom(params).await?;
-        Ok(Self::frame_to_result(frame, None))
+        let rendered = self.exec_zoom(params).await?;
+        Ok(Self::frame_to_result(rendered, None))
     }
 
     #[tool(
         name = "click",
-        description = "Move the pointer to (x, y) in screenshot pixels and click."
+        description = "Move the pointer to (x, y) in native desktop/ruler pixels and click."
     )]
     async fn click(
         &self,
@@ -1126,57 +1457,8 @@ impl SuperpowerServer {
         &self,
         Parameters(params): Parameters<OpenApplicationParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        self.backend.guard_mutation().await?;
-        let apps = tokio::task::spawn_blocking(scan_applications)
-            .await
-            .map_err(|e| ErrorData::internal_error(format!("app scan panicked: {e}"), None))?;
-        let app = find_application(&apps, &params.name).ok_or_else(|| {
-            let hints = suggest_applications(&apps, &params.name);
-            let hint_msg = if hints.is_empty() {
-                String::new()
-            } else {
-                format!(" (did you mean: {}?)", hints.join(", "))
-            };
-            ErrorData::invalid_params(
-                format!("application '{}' not found{hint_msg}", params.name),
-                None,
-            )
-        })?;
-
-        let before_ids: std::collections::HashSet<u64> = self
-            .backend
-            .windows()
-            .list_windows()
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|w| w.id)
-            .collect();
-
-        launch_application(app).await?;
-
-        let mut new_window = None;
-        if params.wait.unwrap_or(true) {
-            for _ in 0..15 {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                if let Ok(windows) = self.backend.windows().list_windows().await
-                    && let Some(found) = windows
-                        .into_iter()
-                        .find(|w| !before_ids.contains(&w.id) && !w.title.is_empty())
-                {
-                    new_window = Some(found);
-                    break;
-                }
-            }
-        }
-
-        let payload = serde_json::json!({
-            "launched": { "id": app.id, "name": app.name },
-            "window": new_window,
-        });
-        Ok(CallToolResult::success(vec![ContentBlock::text(
-            payload.to_string(),
-        )]))
+        let msg = self.exec_open_application(params).await?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(msg)]))
     }
 
     #[tool(
@@ -1187,22 +1469,20 @@ impl SuperpowerServer {
         &self,
         Parameters(params): Parameters<OpenParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        self.backend.guard_mutation().await?;
-        let opened = open_target(&params.target).await?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
-            "Opened {opened}"
-        ))]))
+        let msg = self.exec_open(params).await?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(msg)]))
     }
 
     #[tool(
         name = "list_windows",
-        description = "List open desktop windows with numeric IDs, titles, app IDs, bounds, and focus state."
+        description = "List open desktop windows with numeric IDs, titles, app IDs, bounds, and focus state (supports compact=true)."
     )]
-    async fn list_windows(&self) -> Result<CallToolResult, ErrorData> {
-        let windows = self.backend.windows().list_windows().await?;
-        let json = serde_json::to_string(&windows)
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+    async fn list_windows(
+        &self,
+        Parameters(params): Parameters<ListWindowsParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let msg = self.exec_list_windows(params).await?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(msg)]))
     }
 
     #[tool(
@@ -1266,8 +1546,7 @@ impl SuperpowerServer {
         description = "Read current text from the desktop clipboard."
     )]
     async fn get_clipboard(&self) -> Result<CallToolResult, ErrorData> {
-        let _ = self.backend.ensure_session().await;
-        let text = self.backend.clipboard().get_text().await?;
+        let text = self.exec_get_clipboard().await?;
         Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
     }
 
@@ -1291,15 +1570,8 @@ impl SuperpowerServer {
         &self,
         Parameters(params): Parameters<GetUiTreeParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let interactive_only = params.interactive_only.unwrap_or(true);
-        let elements = self
-            .backend
-            .inspector()
-            .inspect_tree(params.window, params.max_depth, interactive_only)
-            .await?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(
-            format_ui_tree(&elements),
-        )]))
+        let tree = self.exec_get_ui_tree(params).await?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(tree)]))
     }
 
     #[tool(
@@ -1310,14 +1582,8 @@ impl SuperpowerServer {
         &self,
         Parameters(params): Parameters<FindElementsParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let matches = self
-            .backend
-            .inspector()
-            .find_elements(&params.query, params.role.as_deref(), params.window)
-            .await?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(
-            format_ui_tree(&matches),
-        )]))
+        let matches = self.exec_find_elements(params).await?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(matches)]))
     }
 
     #[tool(
@@ -1383,7 +1649,7 @@ impl SuperpowerServer {
 
     #[tool(
         name = "wait_for",
-        description = "Smart wait for ui_idle (frame stability), window_open, window_focused, element_visible, or text_visible."
+        description = "Smart wait for ui_idle (frame stability), screen_changed, window_open, window_focused, element_visible, or text_visible."
     )]
     async fn wait_for(
         &self,
@@ -1412,8 +1678,12 @@ impl SuperpowerServer {
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for SuperpowerServer {
     fn get_info(&self) -> ServerConfig {
+        let instructions = match self.profile {
+            ServerProfile::Full => FULL_SERVER_INSTRUCTIONS,
+            ServerProfile::Compact => COMPACT_SERVER_INSTRUCTIONS,
+        };
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_instructions(SERVER_INSTRUCTIONS)
+            .with_instructions(instructions)
     }
 }
 
@@ -1427,12 +1697,9 @@ mod tests {
         let server = SuperpowerServer::new(AppPaths::from_base_dir(&PathBuf::from("/tmp")));
         let Json(status) = server.health_check().await;
         assert_eq!(status.server, "superpower-mcp");
+        assert_eq!(status.profile, "full");
         assert!(status.capabilities_pending.is_empty());
-        assert!(
-            status
-                .capabilities_ready
-                .contains(&"e2e_packaging".to_string())
-        );
+        assert!(status.capabilities_ready.contains(&"stdio_mcp".to_string()));
         assert!(!status.portal_connected);
     }
 
@@ -1441,7 +1708,7 @@ mod tests {
         let server = SuperpowerServer::new(AppPaths::from_base_dir(&PathBuf::from("/tmp")));
         let info = ServerHandler::get_info(&server);
         assert!(info.capabilities.tools.is_some());
-        assert_eq!(info.instructions.as_deref(), Some(SERVER_INSTRUCTIONS));
+        assert_eq!(info.instructions.as_deref(), Some(FULL_SERVER_INSTRUCTIONS));
 
         for tool_name in [
             "health_check",

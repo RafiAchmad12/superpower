@@ -26,37 +26,76 @@ const DIGITS_3X5: [[u8; 5]; 10] = [
     [0b111, 0b101, 0b111, 0b001, 0b111], // 9
 ];
 
-/// Draws numbered Set-of-Mark bounding boxes and badges onto a cloned image.
+/// Draws numbered Set-of-Mark bounding boxes and badges onto a cloned image (1:1 coordinates).
+#[cfg(test)]
 pub fn render_som_overlay(img: &DynamicImage, elements: &[UiElement]) -> DynamicImage {
     let mut canvas = img.to_rgba8();
+    draw_som_on_canvas(&mut canvas, elements, 0, 0, 1.0);
+    DynamicImage::ImageRgba8(canvas)
+}
+
+/// Renders optional Set-of-Mark bounding boxes and/or the pixel-coordinate ruler in a single
+/// `RgbaImage` pass, scaling elements to match `origin_x/origin_y` and `coord_scale` cleanly.
+pub fn render_overlays(
+    img: &DynamicImage,
+    som_elements: Option<&[UiElement]>,
+    ruler: bool,
+    origin_x: i32,
+    origin_y: i32,
+    coord_scale: f64,
+    cursor_full_px: Option<(f64, f64)>,
+) -> DynamicImage {
+    let mut canvas = img.to_rgba8();
+    if let Some(elements) = som_elements {
+        draw_som_on_canvas(&mut canvas, elements, origin_x, origin_y, coord_scale);
+    }
+    if ruler {
+        draw_ruler_on_canvas(&mut canvas, origin_x, origin_y, coord_scale, cursor_full_px);
+    }
+    DynamicImage::ImageRgba8(canvas)
+}
+
+fn draw_som_on_canvas(
+    canvas: &mut RgbaImage,
+    elements: &[UiElement],
+    origin_x: i32,
+    origin_y: i32,
+    coord_scale: f64,
+) {
     let max_w = canvas.width() as i32;
     let max_h = canvas.height() as i32;
     if max_w == 0 || max_h == 0 {
-        return DynamicImage::ImageRgba8(canvas);
+        return;
     }
+    let s = if coord_scale > 0.0 { coord_scale } else { 1.0 };
 
     for (idx, el) in elements.iter().enumerate() {
-        let color = PALETTE[idx % PALETTE.len()];
-        let x0 = el.bounds.x.clamp(0, max_w - 1);
-        let y0 = el.bounds.y.clamp(0, max_h - 1);
-        let x1 = (el.bounds.x + el.bounds.width as i32).clamp(x0, max_w - 1);
-        let y1 = (el.bounds.y + el.bounds.height as i32).clamp(y0, max_h - 1);
+        let rx0 = ((f64::from(el.bounds.x - origin_x)) * s).round() as i32;
+        let ry0 = ((f64::from(el.bounds.y - origin_y)) * s).round() as i32;
+        let rx1 = ((f64::from(el.bounds.x + el.bounds.width as i32 - origin_x)) * s).round() as i32;
+        let ry1 =
+            ((f64::from(el.bounds.y + el.bounds.height as i32 - origin_y)) * s).round() as i32;
 
-        draw_rect_border(&mut canvas, x0, y0, x1, y1, 2, color);
+        // Skip elements completely outside the cropped/visible region instead of clamping onto edges.
+        if rx1 <= 0 || ry1 <= 0 || rx0 >= max_w || ry0 >= max_h {
+            continue;
+        }
+
+        let color = PALETTE[idx % PALETTE.len()];
+        let x0 = rx0.clamp(0, max_w - 1);
+        let y0 = ry0.clamp(0, max_h - 1);
+        let x1 = rx1.clamp(x0, max_w - 1);
+        let y1 = ry1.clamp(y0, max_h - 1);
+
+        draw_rect_border(canvas, x0, y0, x1, y1, 2, color);
 
         let label = el.som_index.to_string();
-        draw_badge(&mut canvas, x0, y0, &label, color);
+        draw_badge(canvas, x0, y0, &label, color);
     }
-
-    DynamicImage::ImageRgba8(canvas)
 }
 
 /// Draws a pixel-coordinate ruler grid, top/left coordinate labels, and an optional
 /// live cursor crosshair onto an image (adapted from precision visual QA rulers).
-///
-/// `origin_x` and `origin_y` specify the full-desktop pixel origin of the image (`0, 0` for
-/// full screenshots, or `region.x`/`region.y` for cropped/zoomed views). `coord_scale` is
-/// `rendered_px / desktop_px` (e.g. `2.0` for 2x zoom, `0.5` for 50% downscaled screenshot).
 pub fn render_ruler_overlay(
     img: &DynamicImage,
     origin_x: i32,
@@ -65,10 +104,21 @@ pub fn render_ruler_overlay(
     cursor_full_px: Option<(f64, f64)>,
 ) -> DynamicImage {
     let mut canvas = img.to_rgba8();
+    draw_ruler_on_canvas(&mut canvas, origin_x, origin_y, coord_scale, cursor_full_px);
+    DynamicImage::ImageRgba8(canvas)
+}
+
+fn draw_ruler_on_canvas(
+    canvas: &mut RgbaImage,
+    origin_x: i32,
+    origin_y: i32,
+    coord_scale: f64,
+    cursor_full_px: Option<(f64, f64)>,
+) {
     let w = canvas.width() as i32;
     let h = canvas.height() as i32;
     if w < 16 || h < 16 {
-        return DynamicImage::ImageRgba8(canvas);
+        return;
     }
 
     let s = if coord_scale > 0.0 { coord_scale } else { 1.0 };
@@ -83,7 +133,7 @@ pub fn render_ruler_overlay(
     let minor_step = (major_step / 2).max(10);
 
     // Subtle blended grid lines on major (200px) & minor (100px) steps + compact edge labels.
-    let first_x = ((origin_x + minor_step - 1) / minor_step) * minor_step;
+    let first_x = (origin_x + minor_step - 1).div_euclid(minor_step) * minor_step;
     let end_x = origin_x + desktop_w;
     for dx in (first_x..end_x).step_by(minor_step as usize) {
         let px = (f64::from(dx - origin_x) * s).round() as i32;
@@ -95,23 +145,18 @@ pub fn render_ruler_overlay(
         let line_alpha = if is_major { 75 } else { 32 };
         let line_step = if is_major { 2 } else { 4 };
         for y in (tick_len..h).step_by(line_step) {
-            blend_pixel(
-                &mut canvas,
-                px as u32,
-                y as u32,
-                Rgba([0, 210, 255, line_alpha]),
-            );
+            blend_pixel(canvas, px as u32, y as u32, Rgba([0, 210, 255, line_alpha]));
         }
         if px + 28 < w {
             let border = if is_major { PALETTE[0] } else { PALETTE[2] };
-            draw_badge_compact(&mut canvas, px + 2, 2, &dx.to_string(), border);
+            draw_badge_compact(canvas, px + 2, 2, &dx.to_string(), border);
         }
         for y in 0..tick_len.min(h) {
             canvas.put_pixel(px as u32, y as u32, Rgba([255, 220, 60, 255]));
         }
     }
 
-    let first_y = ((origin_y + minor_step - 1) / minor_step) * minor_step;
+    let first_y = (origin_y + minor_step - 1).div_euclid(minor_step) * minor_step;
     let end_y = origin_y + (f64::from(h) / s).round() as i32;
     for dy in (first_y..end_y).step_by(minor_step as usize) {
         let py = (f64::from(dy - origin_y) * s).round() as i32;
@@ -123,16 +168,11 @@ pub fn render_ruler_overlay(
         let line_alpha = if is_major { 75 } else { 32 };
         let line_step = if is_major { 2 } else { 4 };
         for x in (tick_len..w).step_by(line_step) {
-            blend_pixel(
-                &mut canvas,
-                x as u32,
-                py as u32,
-                Rgba([0, 210, 255, line_alpha]),
-            );
+            blend_pixel(canvas, x as u32, py as u32, Rgba([0, 210, 255, line_alpha]));
         }
         if py + 14 < h {
             let border = if is_major { PALETTE[1] } else { PALETTE[2] };
-            draw_badge_compact(&mut canvas, 2, py + 2, &dy.to_string(), border);
+            draw_badge_compact(canvas, 2, py + 2, &dy.to_string(), border);
         }
         for x in 0..tick_len.min(w) {
             canvas.put_pixel(x as u32, py as u32, Rgba([255, 220, 60, 255]));
@@ -154,7 +194,7 @@ pub fn render_ruler_overlay(
                 }
             }
             draw_rect_border(
-                &mut canvas,
+                canvas,
                 (lx - 4).max(0),
                 (ly - 4).max(0),
                 (lx + 4).min(w - 1),
@@ -165,11 +205,9 @@ pub fn render_ruler_overlay(
             let bx = (lx + 10).min((w - 50).max(0));
             let by = (ly + 10).min((h - 16).max(0));
             let label = format!("{},{}", cx_full.round() as i32, cy_full.round() as i32);
-            draw_badge_compact(&mut canvas, bx, by, &label, cross_col);
+            draw_badge_compact(canvas, bx, by, &label, cross_col);
         }
     }
-
-    DynamicImage::ImageRgba8(canvas)
 }
 
 fn blend_pixel(canvas: &mut RgbaImage, x: u32, y: u32, overlay: Rgba<u8>) {
@@ -182,19 +220,26 @@ fn blend_pixel(canvas: &mut RgbaImage, x: u32, y: u32, overlay: Rgba<u8>) {
     canvas.put_pixel(x, y, Rgba([r, g, b, 255]));
 }
 
-/// Compact 1x-scaled badge supporting digits and `,` for ruler ticks and cursor tags.
+/// Compact 1x-scaled badge supporting digits, `-`, and `,` for ruler ticks and cursor tags.
 fn draw_badge_compact(canvas: &mut RgbaImage, x: i32, y: i32, text: &str, border: Rgba<u8>) {
+    enum Glyph {
+        Digit(usize),
+        Comma,
+        Minus,
+    }
     let char_w = 3i32;
     let char_h = 5i32;
     let gap = 1i32;
     let pad = 2i32;
-    let glyphs: Vec<Option<usize>> = text
+    let glyphs: Vec<Glyph> = text
         .bytes()
         .filter_map(|b| {
             if b.is_ascii_digit() {
-                Some(Some((b - b'0') as usize))
+                Some(Glyph::Digit((b - b'0') as usize))
             } else if b == b',' {
-                Some(None)
+                Some(Glyph::Comma)
+            } else if b == b'-' {
+                Some(Glyph::Minus)
             } else {
                 None
             }
@@ -230,7 +275,7 @@ fn draw_badge_compact(canvas: &mut RgbaImage, x: i32, y: i32, text: &str, border
         let ox = bx + pad + idx as i32 * (char_w + gap);
         let oy = by + pad;
         match g {
-            Some(d) => {
+            Glyph::Digit(d) => {
                 let bits_rows = DIGITS_3X5[*d];
                 for (row, &bits) in bits_rows.iter().enumerate() {
                     for col in 0..3 {
@@ -244,10 +289,14 @@ fn draw_badge_compact(canvas: &mut RgbaImage, x: i32, y: i32, text: &str, border
                     }
                 }
             }
-            None => {
-                // Comma glyph at bottom center
+            Glyph::Comma => {
                 canvas.put_pixel((ox + 1) as u32, (oy + 3) as u32, TEXT_WHITE);
                 canvas.put_pixel(ox as u32, (oy + 4) as u32, TEXT_WHITE);
+            }
+            Glyph::Minus => {
+                for col in 0..3 {
+                    canvas.put_pixel((ox + col) as u32, (oy + 2) as u32, TEXT_WHITE);
+                }
             }
         }
     }
