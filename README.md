@@ -100,4 +100,5 @@ Runtime files live in `~/.config/superpower-mcp/`:
   cargo test
   ```
 - **Architecture, Flows & Use Cases:** See [User Flow & Use Cases](knowledge/docs/user-flow-and-use-cases.md) and [Development Plan](knowledge/docs/development-plan.md).
-- **Windows/macOS Expansion:** See the [Cross-Platform Assessment](knowledge/docs/cross-platform-improvement-plan.md) for the gap analysis, personal-tool scope, and phased implementation plan.
+- **Personal Assistant Direction & UI Contract:** See the [Product Brief](knowledge/docs/personal-assistant-product-brief.md) for the general-assistant scope, four-state visible interface, toggleable fail-safe, and trusted-event contract.
+- **Windows/macOS Assessment & Gates:** See the [Cross-Platform Assessment](knowledge/docs/cross-platform-improvement-plan.md) for the gap analysis, capability families, phased build gates, and Windows-to-legacy path.

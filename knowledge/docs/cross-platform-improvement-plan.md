@@ -1,12 +1,14 @@
-# Cross-Platform Assessment: Windows and macOS for a Personal Rust Computer Use Tool
+# Personal AI Agent Assistant on Windows and macOS: Assessment, Direction, and Build Gates
 
 **Assessment date:** 2026-12-18
 
 **Code baseline:** `d390f2b` (the current Linux/Wayland implementation)
 
-**Scope:** analysis and planning only. No product code was changed.
+**Scope:** assessment, product direction, and implementation gates. This revision is documentation-only; no product code was changed.
 
-This report compares the current `superpower-mcp` implementation with all ten documents in the [Computer Use research bundle](computer-use-research/README.md). It then adapts the findings to a narrower goal than the bundle assumes: a **personal tool, built in Rust, usable on Windows and macOS without first becoming a commercial product**.
+This report compares the current `superpower-mcp` implementation with all ten documents in the [Computer Use research bundle](computer-use-research/README.md). It then adapts the findings to the owner's actual goal: a **personal, general AI agent assistant that can do real work on the owner's laptop while they are away**, initially on Windows and later natively on macOS. It is not a commercial product for everyone.
+
+The desktop-control layer remains a core capability, but it is no longer the whole product. The assistant is composed of a **dedicated harness and visible interface**, the **Superpower MCP host and native providers**, and a **separately built report platform**. The [personal assistant product brief](personal-assistant-product-brief.md) is the normative UI, state, autonomy, and fail-safe contract for that product; this report owns the code gap analysis and implementation gates.
 
 Evidence in this report is distinguished as follows:
 
@@ -19,19 +21,21 @@ The audit was source-based. The current checkout was not built or exercised on L
 
 ## 1. Decision summary
 
-1. **The current application is a feature-rich Linux automation server, not yet a cross-platform Computer Use runtime.** It has useful perception and MCP features, but most control-plane invariants in the research bundle—application-scoped consent, fresh snapshots, cancellation, explicit outcomes, and bounded helper IPC—are missing or have the opposite behavior.
+1. **The current application is a feature-rich Linux automation server, not yet a general cross-platform assistant runtime.** It has useful perception and MCP features, but most control-plane invariants in the research bundle—application-scoped consent, fresh snapshots, cancellation, explicit outcomes, and bounded helper IPC—are missing or have the opposite behavior.
 2. **Do not port the current tool handlers directly to two new operating systems.** That would duplicate the same unsafe semantics in three native implementations. Put one small execution boundary in front of the existing Linux backend first, and make Windows and macOS provide native capabilities behind it.
-3. **Recommended order: Windows first, then macOS.** The research bundle contains real Windows evidence, the current development machine is Windows, and UIA/capture/input can be prototyped there immediately. macOS has a separate permission model and needs its own feasibility spike. Reverse the order if the target Mac is the actual daily-use machine; the shared architecture below does not change.
+3. **Recommended order: Windows first, then macOS.** The research bundle contains real Windows evidence, the current development machine is Windows, and UIA/capture/input can be prototyped there immediately. macOS has a separate permission model and needs its own feasibility spike. When macOS reaches daily use, the Windows provider becomes an optional legacy provider; the host and assistant contract do not depend on it.
 4. **Keep Rust for the MCP host and shared domain.** Use a separate native helper per OS. A Rust helper with the `windows` crate is the default Windows choice; a small Swift helper is the pragmatic macOS default. If Rust UIA interop blocks progress, a C# helper behind the same IPC contract is an acceptable fallback. The protocol boundary matters more than forcing every helper to use one language.
-5. **Personal use changes scope, not the basic safety rules.** Skip multi-tenant policy, fleet management, code mode, rich animation, and a desktop control center for now. Keep explicit user control, least-disruptive actions, privacy, bounded operations, and honest results. A personal agent can still overwrite a document, read private screen content, or be manipulated by text on a page.
+5. **The overall product is a general personal assistant, not just a desktop-control MCP.** Its harness plans and composes reusable capability families: system health, local workloads and schedules, files/documents, information research, desktop applications, and report handoff. Node servers, WSL jobs, health checks and news reports are acceptance examples, not the definition or limit of the product. Direct structured capabilities are preferred; CUA is the real-app interface and fallback when a direct route does not exist.
+6. **The visible interface and fail-safe are first-class product requirements, not later polish.** The dedicated harness shows white idle/waiting, breathing blue working, orange needs attention, and red blocked/error/human intervention. These states come from trusted executor/workflow events, never from model self-report. The owner can arm a bounded task and toggle capabilities off; pause, stop, reset, and unknown-outcome latching are enforced by the host. The detailed contract is in the [product brief](personal-assistant-product-brief.md).
+7. **Personal use changes scope, not the basic safety rules.** Skip multi-tenant policy, fleet management, code mode, app-store distribution, and general plugin ecosystems. Keep explicit user control, least-disruptive actions, privacy, bounded operations, and honest results. A personal agent can still overwrite a document, read private screen content, or be manipulated by text on a page.
 
 The immediate recommendation is therefore:
 
 ```text
-now         fix the non-negotiable safety defects and introduce the shared host boundary
-next        Windows read-only provider, then separately gated Windows input
-then        macOS permissions/capture/AX feasibility, then read-only and controlled input
-later       optional Linux feature parity, richer UI, persistent grant management, signing polish
+now         fix the non-negotiable safety defects, introduce the shared host contract, and agree trusted events/state
+next        Windows read-only provider, then separately gated input plus the visible four-state assistant slice
+then        macOS permissions/capture/AX feasibility, then the same assistant slice on macOS
+later       broaden reusable capability families, optional Linux parity, persistent grants, packaging/update polish
 ```
 
 ## 2. What to take from the research bundle
@@ -43,10 +47,10 @@ The bundle is mature-product research, but it explicitly labels DSH facts, obser
 | Authority and objects | Host enforces consent, targets, snapshots, and limits; model and screen text are untrusted | One local user and usually one agent session; start with a small allowlist instead of a full permission center | Multi-agent fairness, delegated-agent policy, plugin framework |
 | Native boundary | Separate native helper so COM/AppKit/AX failures cannot wedge or expand the MCP host | One lazily spawned child helper per host, over current-user local pipes, is enough initially; no always-on multi-tenant daemon | Shared helper service, named-pipe server for many agents, custom update channel |
 | Outcomes | Separate refusal, dispatch, fresh verification, and unknown outcome | A compact receipt and stable error code are enough; do not build a policy DSL | Automated verifiers for arbitrary applications |
-| Least disruption | Prefer AX actions and window-scoped observation; system input is explicit and separate | On new providers, system input starts off and can be enabled for a run; preserve legacy Linux behavior behind an explicit migration flag | Preview animations, preparation observers, complex activity UI |
+| Least disruption | Prefer AX actions and window-scoped observation; system input is explicit and separate; use a direct local capability before a GUI | On new providers, system input starts off and can be enabled for a run; preserve legacy Linux behavior behind an explicit migration flag | Per-step prepare observers, full-screen live previews, extra animation embellishment |
 | Permissions and privacy | Per-application product allowlist remains separate from OS grants; scoped screenshots; metadata-only logs | Human-edited startup allowlist and session-only grants are a reasonable alpha; no model-callable "grant me" tool | SQLite grant UI, persistent deny administration, publisher-grade identity, enterprise audit |
 | Bounds and recovery | Deadlines, byte limits, cancellation, cleanup, invalidation after helper failure | Atomic clicks/typing/hold-for-a-fixed-duration only. Remove free-form cross-call input holding from the portable surface | UIA diffs, live previews, code mode, long-running programs |
-| UX | Clear error causes, target names, "sent" versus "needs check", visible pause/stop | CLI setup and diagnostics first; a Tauri UI is not a prerequisite for a safe personal alpha | Full settings/onboarding suite, themes, animations |
+| UX | Clear error causes, target names, "sent" versus "needs check", visible pause/stop, and the four-state assistant indicator driven by trusted events | The dedicated harness owns the polished interface and fail-safe controls. It uses executor/workflow events; a target border or cursor is shown only for real activity and never fakes an action | Commercial onboarding, theme marketplace, decorative motion unrelated to state |
 | Release | Versioned protocol, helper hash/version check, stable artifact identity | Local builds are fine. macOS still needs a stable signing identity to keep TCC grants; notarization can wait until distribution to another Mac | Commercial Authenticode process, SBOM program, auto-update/rollback, fleet rollout |
 
 ### Accuracy limits of the research
@@ -228,33 +232,40 @@ Rust bindings do exist for these frameworks (for example `objc2-application-serv
 
 ## 8. Recommended target design
 
-### Minimal personal architecture
+### Product and control-plane split
 
 ```text
-MCP clients
-   | stdio JSON-RPC via rmcp
-   v
-Rust MCP adapter
-   | typed tool calls; no native calls
-   v
-Rust CUA host / executor                         <-- the only authority
-   | validate -> authorize app -> resolve route -> actor -> deadline/cancel
-   | owns handles, snapshots, fresh coordinates, receipts, media, session grants
-   | bounded versioned JSONL request/reply over private child-process pipes
-   v
-native helper (one per host, user session, user privileges)
-   | Windows: UIA + Win32 capture/input        macOS: Swift AX + ScreenCaptureKit + CGEvent
-   v
-operating system / desktop
+Dedicated assistant harness + visible interface
+  task planning, workflow composition, schedules, report handoff
+  white idle | blue breathing working | orange needs attention | red blocked/error
+  arm/disarm, capability toggles, pause/stop, inspect/reset
+       |
+       +--> ordinary agent capabilities:
+       |      web search/fetch, files and documents, health diagnostics,
+       |      WSL job runner now / native job and schedule runner later
+       |
+       +--> Superpower MCP (stdio via rmcp) --> Rust CUA host / executor
+       |      validate -> authorize -> resolve route -> actor -> deadline/cancel
+       |      owns app handles, snapshots, fresh coordinates, receipts, budgets, events
+       |      bounded versioned JSONL over private child-process pipes
+       |      --> native helper: Windows UIA/Win32 now;
+       |                        macOS Swift AX/ScreenCaptureKit/CGEvent later
+       |
+       +--> separate report platform through a dedicated harness integration
+              delivery, destinations, formatting service, retention
 ```
 
-For this personal tool, start with one **lazily spawned child helper per host process** communicating over stdin/stdout pipes (or current-user named pipes on Windows). Windows can put the helper in a kill-on-close Job object. A long-lived shared helper service is only needed when many hosts/agents must coordinate, so it is unnecessary complexity now. The helper must be the process holding native resources and OS permissions; it must not run as a network service or elevated/admin process.
+The **overall product** is the assistant harness composed with these capabilities; Superpower MCP is one supply of real desktop/system actions and trusted events, not the whole assistant. The assistant should be general: it composes reusable capability families (system health, workloads and schedules, files/documents, information, desktop apps, report handoff) instead of embedding a separate script for Node, cron or news. Direct structured routes are preferred. CUA is the native interface for real apps and the fallback where a direct capability is missing.
+
+For this personal tool, start with one **lazily spawned child helper per CUA host process** communicating over stdin/stdout pipes (or current-user named pipes on Windows). Windows can put the helper in a kill-on-close Job object. A long-lived shared helper service is only needed when many hosts/agents must coordinate, so it is unnecessary complexity now. The helper must be the process holding native resources and OS permissions; it must not run as a network service or elevated/admin process.
 
 This preserves the key control-plane split without copying DSH's multi-agent deployment:
 
 - **MCP adapter:** schema and transport only.
-- **Host/executor:** all product authorization and state. No tool or batch path may bypass it.
+- **Host/executor:** all desktop-operation authorization and state. No tool or batch path may bypass it; it emits the truthful lifecycle events that the harness displays.
 - **Helper:** validates the admitted native target again, performs bounded native operations, reports dispatch acknowledgement and cleanup state. It never decides whether an app is granted.
+- **Dedicated harness:** owns task intent, autonomous workflow, schedules, report formatting, visible state and owner-controlled fail-safe toggles. It does not bypass the host on desktop operations. It routes jobs, health and research through the most suitable capability rather than sending everything through GUI automation.
+- **Report platform:** receives a structured report handoff from the harness. It is built separately and is not embedded in Superpower MCP or the native helper.
 
 ### Contract to settle before implementation
 
@@ -266,6 +277,8 @@ This preserves the key control-plane split without copying DSH's multi-agent dep
 6. **Cancellation and cleanup ownership.** Each request has a monotonic deadline and cancellation token. The helper acknowledges cancel or records what already dispatched. Per-connection held resources (if raw APIs ever return) are released in reverse order; unconfirmed cleanup is visible. Portable alpha exposes no cross-call held resources.
 7. **Application identity and allowlist.** Use native identity with display name/path/team or package metadata; store canonical identity for grants. Keep session allowlist distinct from OS permissions. Do not grant based on display name/title alone. Revalidate the target process/window identity before high-risk input.
 8. **Privacy defaults.** Window-scoped screenshots and tree reads only for allowed apps. Do not persist screenshots by default; if an attachment cache is added, use app data with restrictive ACLs and TTL. Log metadata (request ID, app alias, method, route, outcome, duration, error code), never full typed text, clipboard content, accessibility text, images, or tokens. Let the user opt into a redacted diagnostic bundle.
+9. **Trusted state events and the four-state UI contract.** The executor and harness workflow emit sequence-numbered, local-only, secret-free events for task/operation lifecycle, target geometry, route, outcome and human next step. The harness maps them to **white idle, breathing blue working, orange needs attention, and red blocked/error needing intervention**. Blue work is real work, not a success promise; orange pauses mutation for a person; red stops and latches until explicit human reset. A verified completion returns to white with a durable report. Only system-input routes move the real cursor; UIA/AX actions get a semantic cue instead of a fake pointer animation. The [product brief](personal-assistant-product-brief.md) defines the full contract.
+10. **Owner-controlled fail-safe.** Autonomy is disarmed after harness start/restart until the owner starts a task or a pre-armed schedule runs. The envelope specifies apps/capabilities, budgets, allowed paths/destinations and schedule. Master and per-capability toggles—especially system input, clipboard and local workload writes—must take effect in the executor before the next native/local operation, not merely change the UI. Pause, stop, inspect/reset and an always-available local emergency control cannot be driven by the model. An uncertain outcome never auto-retries.
 
 ### How much policy is enough for a personal alpha?
 
@@ -281,9 +294,9 @@ The research recommends SQLite and a permission center for a mature product. Tho
 - Desktop-global screenshot as the default capture, annotation overlays, OCR on the whole desktop, and region-based OCR before authorization.
 - Human-like cursor arcs/default typing cadence as a core default. They add delay and nondeterminism, are associated with anti-bot evasion rather than reliability, and are poor defaults for a personal tool. Keep them opt-in or drop them from the new provider.
 - Clipboard-backed typing with automatic restoration, broad clipboard reads, and long batches that can retry.
-- Live previews, animations, code mode, diff subscriptions, UI onboarding, multi-agent scheduling, and an auto-updater.
+- Unbounded full-screen live previews, per-step decorative animation, code mode, diff subscriptions, multi-agent scheduling, and an auto-updater. The harness-owned four-state status surface, target border, semantic cue and limited cursor/operation feedback are **in scope**.
 
-Keep OCR/zoom/SoM and batching on the roadmap as **high-level host features**: OCR is useful for Windows custom canvases and macOS; native macOS Vision and Windows OCR are options, but they should run over an already-authorized window screenshot after the core path is trustworthy. They are not part of the first Windows observe slice.
+Keep OCR/zoom/SoM and batching on the roadmap as **high-level assistant/CUA features**: OCR is useful for Windows custom canvases and macOS; native macOS Vision and Windows OCR are options, but they should run over an already-authorized window screenshot after the core path is trustworthy. They are not part of the first Windows observe slice.
 
 ## 9. Implementation roadmap and acceptance gates
 
@@ -292,11 +305,11 @@ Keep OCR/zoom/SoM and batching on the roadmap as **high-level host features**: O
 Do this against the existing Linux backend, not a fresh rewrite:
 
 1. Fix the confirmed P0 errors: remove unsafe generic batch retry, introduce freshness for element handles, stop implicit clipboard mutation, quarantine raw held-input tools, and ensure all reads/capture/input pass one app authorization gate.
-2. Introduce portable core types and an executor boundary. Keep native Linux functions as an adapter behind a provider trait/interface; do not move every tool at once. Every public tool, including each `actions` step, must go through the same executor.
-3. Add a deterministic fake provider and cross-platform tests for: unapproved target never reaches native; a second tree read rejects old element; cancel-before-dispatch has no effect; timeout/cancel after dispatch is unknown; no auto-retry after unknown; helper exit invalidates handles; batch stops rather than replaying; size/node/deadline limits.
+2. Introduce portable core types, an executor boundary, and a sequence-numbered event contract. Keep native Linux functions as an adapter behind a provider trait/interface; do not move every tool at once. Every public tool, including each `actions` step, must go through the same executor and emit trusted lifecycle events for the harness.
+3. Add a deterministic fake provider and cross-platform tests for: unapproved target never reaches native; a second tree read rejects old element; cancel-before-dispatch has no effect; timeout/cancel after dispatch is unknown; no auto-retry after unknown; helper exit invalidates handles; batch stops rather than replaying; size/node/deadline limits; state mapping from events (including unknown staying red until human reset) and fail-safe disable before next dispatch.
 4. Split the binary's startup/platform modules so shared crates compile without `ashpd`, `zbus`, `reis`, Unix file modes, or Linux desktop shell commands. Keep Linux available behind its target provider. Start CI compilation/tests for a Windows host with the fake provider and macOS with Swift test target if introduced.
 
-**Exit gate:** on Linux the app still has its useful read/wait/batch behavior, but no mutation can bypass the executor; a fake-provider test suite passes on Windows and macOS; `cargo check` reaches only OS-provider crates on each target. No further OS UI work is required yet.
+**Exit gate:** on Linux the app still has its useful read/wait/batch behavior, but no mutation can bypass the executor or its trusted events; a fake-provider test suite passes on Windows and macOS; `cargo check` reaches only OS-provider crates on each target. The four-state UI/fail-safe contract is agreed in the product brief; building the interface itself follows in Phase 2.
 
 ### Phase 1 — Windows read-only alpha (recommended first)
 
@@ -307,17 +320,21 @@ Implement the smallest Windows helper and provider for an explicitly allowlisted
 - Read one bounded UIA tree for an authorized window (nodes/depth/text/time limits, partial/unreadable markers, stable error codes).
 - Capture only that window, with pixels/dimensions/bounds/scale and a generation. Return exact delivered-image metadata and enforce encoded/pixel caps.
 - Optional wait_for on the new observation model; no input methods.
+- Emit target-selection and observation lifecycle events with real window geometry so the harness can later draw and remove a truthful border without inventing activity.
 
 **Exit gate:** a human pre-approves Notepad and one Chromium window; the agent can inspect their tree and window screenshot, but an unlisted app cannot be selected/read/captured; moving/resizing between screenshot and a later request makes old coordinates invalid; helper kill invalidates handles and a new selection starts cleanly. Repeat on 100/125/150/200% scaling and a second monitor. Do not claim universal UIA coverage.
 
-### Phase 2 — Windows controlled-input alpha
+### Phase 2 — Windows controlled input and the first visible assistant slice
 
 - Add AX invoke/set-value on supported controls. These still require an app grant and current snapshot even though they do not use the physical mouse/keyboard.
 - Add atomic click/drag/type/key-tap through a **separate system-input opt-in**, off for new providers by default. Validate allowed foreground/target and recheck after any wait in the same actor turn; implement a simple quiet-period guard before enabling full input. Never silently focus another app.
 - Add dispatch receipts, post-call fresh-observation guidance, error recovery text, and no automatic retry. Add helper cancel/ack for queued/in-progress requests; test helper death at each stage.
 - Do not expose free-form held input until cleanup ownership and user-visible failure handling exist.
+- Build the dedicated harness's first visible slice against the trusted events: **white** idle, slow-breathing **blue** work and actual target border, **orange** needs-attention pause, and **red** blocked/error until explicit reset. Put the real OS cursor on screen only for system-input routes; use a semantic highlight rather than a fake pointer for UIA actions.
+- Implement the toggleable fail-safe as enforcement: default disarmed on restart, per-capability toggles that prevent the next operation at the host/executor, pre-armed schedules only within their envelope, always-available pause/stop, inspect/reset for red, and unknown-outcome latching. The model cannot change these controls.
+- Prove one general assistant workflow through the harness with the least invasive capabilities—for example, a native laptop-health check, a saved report artifact, and a handoff to the separate report platform or a stub. Do not hard-code this workflow into the MCP server. Then demonstrate a second, different family such as one semantic app action or a WSL job check to show that composition is reusable.
 
-**Exit gate:** UIA action works without moving the real pointer; system keyboard/mouse refuses when disabled; foreground change/user activity before dispatch has no effect; a timeout after input is reported as unknown; fresh UI state, not a hash heuristic, confirms the intended effect; clipboard does not change as a hidden consequence of typing.
+**Exit gate:** UIA action works without moving the real pointer; system keyboard/mouse refuses when disabled; foreground change/user activity before dispatch has no effect; a timeout after input is reported as unknown; fresh UI state, not a hash heuristic, confirms the intended effect; clipboard does not change as a hidden consequence of typing. The harness demonstrably shows all four states from real events, not a mock animation; turning a capability off prevents real dispatch; pause stops new work; stop cancels/invalidates owned work; red cannot silently retry. One ordinary personal task reaches a verified result and a report handoff without bespoke code for that task inside the MCP.
 
 ### Phase 3 — macOS permission and observation spike, then alpha
 
@@ -338,38 +355,46 @@ Only after that, implement read-only authorized app selection, AX tree observati
 - Helper crash/restart, cancel before/after dispatch, sleep/wake/display changes, lock screen, permission revoked while running, and process exit handling.
 - Metadata-only local audit plus a simple diagnostics command; retention/clear controls only if screenshots are ever persisted.
 - Stable bundle/signing identity documented. Notarization/installer polish only when distributing to another person's Mac.
+- Use the same harness/workflow state model, four colours and fail-safe semantics on macOS, with a native overlay implementation that has the same click-through/exclusion/no-fake-cursor behaviour. Platform-specific permissions and cursor mechanics stay in the macOS provider.
 
-**Exit gate:** same no-bypass/no-blind-retry outcome tests as Windows; native permission revocation invalidates access without a helper restart race; no stuck input on normal cancellation/error paths; forced-kill limitation and secure-input restrictions are documented.
+**Exit gate:** same no-bypass/no-blind-retry outcome tests as Windows; native permission revocation invalidates access without a helper restart race; no stuck input on normal cancellation/error paths; forced-kill limitation and secure-input restrictions are documented; a real delegated task completes through the same harness UI and trusted event contract.
 
 ### Phase 5 — optional parity and comfort features
 
-After both new providers survive real daily tasks: restore higher-level OCR/zoom/wait/batch features over authorized window observations, evaluate native OCR, add a lightweight personal UI or tray if genuinely needed, add persistent grant/revocation management, then signing/updater and optionally code mode. Linux keeps working behind the same provider contract; avoid making all 29 current tools a compatibility requirement for Windows/macOS.
+After both new providers survive real daily tasks: restore higher-level OCR/zoom/wait/batch features over authorized window observations, evaluate native OCR, broaden reusable assistant capability families, harden the harness interface and history/artifacts, add persistent grant/revocation management, then packaging/update polish and optionally code mode. Linux keeps working behind the same provider contract; avoid making all 29 current tools a compatibility requirement for Windows/macOS.
 
-## 10. Personal project scope: what "done" should mean
+### Legacy gate for Windows
 
-This does not need to satisfy the bundle's commercial "mature product" checklist to be valuable. A realistic personal definition of done is:
+Windows stays the active first provider until macOS passes Phase 4 on the owner's real Mac. At that point, move the Windows implementation to an optional legacy provider/crate that is excluded from default builds. Keep its last working code and limitations documented; do not delete it until macOS has proven daily use. The assistant harness, workflow/state contract, report-platform boundary, and any host-side job runner are platform-neutral and must not be moved to legacy with the Windows desktop provider. Windows-specific WSL job orchestration belongs to the job-runner side, not the UIA helper, so it does not block that retirement.
 
-- One person can install/launch the MCP server on their Windows PC and Apple Silicon Mac and run a small, clearly reported set of observe/control tools.
-- Every read/capture/input requires a human-owned app allowlist; OS permission and product app consent are displayed as different concepts.
-- The model can query truthful platform capabilities and gets stable errors that say whether to re-observe or stop.
-- No batch/automatic retry repeats a possibly effective action; a helper crash does not silently reuse old handles.
-- System input is explicitly enabled for the new providers and can be left off for a read-only agent. Raw held input is absent until cleanup is credible.
-- Retina/HiDPI and multi-monitor coordinates are tested; screenshots are window-scoped and bounded.
-- Logs do not contain screenshots, accessibility dumps, clipboard text, or typed secrets. There is no claim of universal compatibility or universal cleanup.
-- The Linux backend still passes its existing tests; a fake provider host suite runs in CI on Windows and macOS; real desktop smoke tests are recorded manually on each target because hosted CI cannot grant interactive TCC/UIA access reliably.
+## 10. Personal project definition of done
 
-Explicitly **not** required now: accounts, cloud services, billing, multi-user tenancy, organization audit, a plugin ecosystem, remote control, code-mode REPL, always-on service, app-store distribution, or feature parity across every existing Linux tool.
+This does not need to satisfy the bundle's commercial "mature product" checklist to be valuable. A realistic definition of done for the personal assistant is:
+
+- The dedicated harness can accept a delegated task while the owner is away and complete it through the active autonomy envelope without step-by-step human prompting. Capability families—not hard-coded Node/cron/news recipes—determine how it does the work.
+- At least two genuinely different families work end to end. For example: native system health plus a saved report and report-platform handoff; a WSL job/server check; a semantic desktop-app action; information research saved as a document. The separate report platform receives a verified structured report, not ad hoc code inside the UIA helper.
+- The visible interface matches the real contract: **white** idle/waiting, breathing **blue** working around the actual target when applicable, **orange** needs-attention pause, and **red** blocked/error until human reset. Completion is a durable report with the indicator back at white—not green, not “dispatched”.
+- Visual indicators are truthful: actual cursor only when the system-input route moved it; UIA/AX actions use a semantic cue. Target borders are click-through, outside captures/accessibility trees, and harmless if the overlay fails.
+- The fail-safe is enforceable and toggleable: owner starts/arms task envelopes; restart starts disarmed; system input, clipboard, local workloads and other risky families remain off until included; disabling a control prevents the next actual operation; pause/stop/reset and a local emergency control work. Orange/red cannot be dismissed or rearmed by the model. An uncertain effect latches and never auto-retries.
+- Every read/capture/input requires a human-owned app allowlist; OS permission, product app authorization, the autonomy envelope and report-platform delivery approval are distinct.
+- The model gets truthful capability reports and stable errors saying whether to re-observe, stop, or ask the owner. No batch retry repeats a possibly effective action; helper failure does not silently reuse old handles.
+- System input stays off for new providers until explicitly enabled. Raw held input is absent until cleanup ownership is credible. WSL job control is handled by the harness/job runner, not by typing in a terminal window.
+- Retina/HiDPI and multi-monitor coordinates are tested; screenshots are window-scoped and bounded. Logs contain no screenshots, accessibility dumps, clipboard content or typed secrets.
+- Windows proves the first complete assistant slice. macOS later passes the same gates through the same event/state contract before Windows becomes optional legacy. Linux continues behind the provider boundary and its existing tests pass.
+
+Explicitly **not** required now: a product for other people, accounts, cloud services, billing, multi-user tenancy, organization audit, plugin marketplace, remote control, code-mode REPL, always-on multi-tenant desktop daemon, app-store distribution, per-step cinematic animation, or feature parity across every existing Linux tool.
 
 ## 11. Open decisions before coding
 
-1. **First target machine:** Windows is recommended first because the research evidence exists; if the Mac is the daily driver, do macOS Phase 3 immediately after Phase 0.
+1. **First target machine:** Windows first, as agreed; the Mac provider comes after the Windows slice proves the shared contract. Windows remains the active provider until macOS passes the Phase 4 gate on the owner's real Mac, then becomes optional legacy.
 2. **Minimum OS versions:** recommend a concrete baseline such as Windows 11 x64 and Apple Silicon macOS 14+ to avoid supporting old capture APIs and Intel hardware initially. Confirm the actual hardware before committing; picking macOS 14+ permits the single-frame ScreenCaptureKit path, but a stream fallback is still needed for some cases.
 3. **Helper language:** Rust Windows helper is the default; Swift macOS helper is the pragmatic default. Do not start both native providers before the shared fake-provider suite passes.
-4. **Alpha consent mechanism:** manually edited local allowlist is the smallest safe starting point. A native/host-evaluated consent prompt can replace it in beta; do not expose a model-callable grant tool in the meantime.
-5. **At most one agent at a time initially.** This removes multi-client helper and cross-agent fairness work without weakening the per-operation authority checks.
+4. **Alpha desktop authorization:** a human-owned local app allowlist is the smallest safe starting point. A harness-evaluated permission prompt can replace it in beta; do not expose a model-callable grant tool in the meantime.
+5. **Harness interface technology:** the exact UI stack (for example Tauri or another local app shell) is a harness decision, not a reason to bypass the MCP/event contract. Use the [product brief](personal-assistant-product-brief.md) for the required states, overlay constraints, and fail-safe behaviour regardless of toolkit.
+6. **One active interactive desktop task at a time initially.** Schedules may start while the desktop is idle and must create their own pre-armed envelope. This avoids multi-agent fairness work without weakening per-operation authority.
 
 ## 12. Bottom line
 
-The project does not need a rewrite and should not chase full DSH parity. Its strongest assets are its Rust MCP surface and visual/semantic perception ideas. Its largest weakness is not missing Windows or macOS APIs; it is that the current architecture treats "a tool can reach the OS" as "the agent may perform this action." Porting that directly would multiply the weakness.
+The project does not need a rewrite and should not chase full DSH parity. Its strongest assets are its Rust MCP surface, semantic/visual perception, and local-workflow ideas. Its largest weakness is not missing Windows or macOS APIs; it is that the current architecture treats "a tool can reach the OS" as "the agent may perform this action." Porting that directly would multiply the weakness, and treating the MCP alone as the whole product would miss the assistant experience.
 
-Build the small, shared authority/outcome layer and fake-backend tests first. Then let a narrow Windows helper prove observation, followed only by separately gated input. Use the same contract for a deliberately small macOS helper after validating TCC, AX, and ScreenCaptureKit on real hardware. Keep the Linux extras as optional reach, not the blueprint.
+Build the shared authority/outcome/event contract and fake-backend tests first. Then let a narrow Windows helper prove observation, followed by separately gated input and the first visible four-state assistant slice driven by trusted events. Prove one reusable workflow through the harness and separate report handoff before adding WSL jobs, research and more apps. Use the same contract for a deliberately small macOS helper after validating TCC, AX and ScreenCaptureKit on real hardware. Keep the Linux extras as optional reach, and retire Windows to optional legacy only when macOS has earned daily use.
