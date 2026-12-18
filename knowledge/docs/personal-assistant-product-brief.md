@@ -6,6 +6,8 @@
 
 This brief records the project's revised goal. It is the product-direction companion to the [cross-platform assessment](cross-platform-improvement-plan.md). Where older wording in that assessment treats Superpower as only a desktop-control tool or defers the interface, this brief takes precedence.
 
+**Normative language:** MUST, MUST NOT, REQUIRED, SHOULD, and MAY are used as requirements. Requirement IDs in the specification sheet are the vocabulary used by the [AI agent build guide](personal-assistant-build-guide.md). The [assessment](cross-platform-improvement-plan.md) records the current-code gaps and gate order.
+
 ## 1. What we are building
 
 **A personal AI agent assistant for the owner's own laptops, able to do real work through the same interfaces a person uses.** The owner can delegate a task and leave; the assistant keeps working within a pre-approved scope, reports useful results, and visibly shows when it is working, waiting, or blocked.
@@ -23,7 +25,58 @@ The target is **general personal computing assistance**. The assistant harness u
 
 These tasks share one pattern: **understand a goal → use the least invasive capable mechanism → verify the result → report through the separate interface**.
 
-## 2. Product parts and ownership
+## 2. Specification sheet and guardrails
+
+This sheet defines what the product is. A build that lacks any `MUST` item is not ready to be called the personal assistant described here.
+
+| ID | Requirement | Acceptance evidence |
+|---|---|---|
+| **PR-01** | The product is a personal assistant for the owner's own laptop(s), not a multi-user or commercial platform. | No account, billing, tenant or marketplace work is needed to pass the first gates. |
+| **PR-02** | The assistant MUST be general: the harness composes reusable capability families rather than a separate hard-coded program for Node, cron, health checks or news. | At least two different capability families complete through the same harness and contract; adding an example workflow requires no new bespoke branch in the MCP server. |
+| **PR-03** | The harness, Superpower MCP host, native helper and separate report platform MUST keep their ownership boundaries in section 3. | Report delivery/accounts are not implemented inside the MCP helper; frontend does not enforce native authority. |
+| **PR-04** | Use the least invasive capable route: a typed local capability or direct API before CUA; UIA/AX semantics before pixel input; system input last. | A health/job operation works without opening a terminal UI; accessible controls are used without moving the cursor. |
+| **PR-05** | Within an explicitly pre-armed envelope, a delegated task can continue while the owner is away and hand a verified result/artifact to the separate report platform. | One real delegated task completes and produces a durable report without per-step prompts; failure/delivery uncertainty is visible. |
+| **UX-01** | The human-visible task state MUST be white idle/waiting, slow-breathing blue working, orange needs-attention, or red blocked/error requiring intervention, as defined in section 4. | Literal labels, icons and all four states can be observed; state comes from trusted events. |
+| **UX-02** | Completion MUST NOT be shown as green or as a bare dispatched acknowledgement. A verified completion returns the indicator to white and leaves a durable completion record/report. | A dispatched-but-unverified action shows “Needs check”; an unknown outcome stops red; no green state exists. |
+| **UX-03** | Target borders, cursor feedback and operation labels MUST reflect actual trusted executor/workflow state. Do not fake a cursor for UIA/AX work or claim work is happening when no task is active. | Compare events with rendered UI on real operations; accessibility actions show an element cue rather than a moving system pointer. |
+| **UX-04** | The overlay is click-through, non-focusing, absent from captures/accessibility trees used by the agent, follows real target geometry, and its failure never changes authority or safety enforcement. | Overlay present and absent during a capture yields the same image/coordinates; overlay failure falls back to ordinary status UI with control unchanged. |
+| **UX-05** | State MUST be conveyed by label and icon as well as colour; motion is optional under reduced-motion preferences; events/UI do not expose typed secrets or full sensitive content. | Reduced-motion/accessibility check passes; a secret text sample never appears in status/events. |
+| **FS-01** | After harness start/restart, automation MUST be disarmed until the owner starts a task or a pre-armed schedule becomes due. Every task has a bounded autonomy envelope. | Restart shows idle and refuses unattended work until armed; an out-of-envelope app/action/budget stops for attention. |
+| **FS-02** | Master and per-capability toggles MUST remove real authority in the host/executor before the next native or local operation. The model MUST NOT change its envelope, permissions or safety controls. | Turning off system input, clipboard, desktop access or a local workload makes the next call refuse before dispatch; no model tool edits toggles. |
+| **FS-03** | Pause, stop, inspect/reset and an always-available local emergency control MUST exist and behave as specified in section 6. Stop affects work owned by the task, not unrelated user services. | Pause prevents new dispatch; stop cancels/invalidates owned work; red requires explicit inspection/reset; unrelated jobs stay running. |
+| **FS-04** | A timeout/cancel after possible effect, helper crash during mutation, or unconfirmed cleanup MUST latch as unknown/needs-human; never auto-retry a possibly applied action. | Fault-injection tests show no replay, red state, invalidated handles and a clear human next action. |
+| **SC-01** | Every application read, capture and input MUST require a human-owned application authorization. An OS permission, portal token or app allowlist for a different purpose is not a grant. | Unlisted apps cannot be selected, observed, captured or controlled; negative tests inspect the provider boundary. |
+| **SC-02** | App/window/element/screenshot references MUST be opaque, scoped and freshness-checked. A new observation invalidates old elements; moved/resized windows invalidate coordinates; revoked/stale handles fail closed. | Old element after re-read fails `STALE_SNAPSHOT`; old screenshot coordinates after move/size fail without native input. |
+| **SC-03** | Mutating results MUST distinguish `RefusedBeforeDispatch`, `Dispatched`, and `UnknownOutcome`; `Confirmed` is a separate fresh observation. No automatic retry after a possible effect. | Fake-provider and real-operation tests prove batch and transport do not repeat a post-effect failure. |
+| **SC-04** | Every operation and queue MUST be bounded: deadlines covering queue+native work, frame/request/response/tree/screenshot/clipboard/input limits, cancellation, cleanup acknowledgement and bounded batch wall time. | Oversized/malformed/slow/hung cases fail with stable codes, no unbounded allocation and no orphaned task. |
+| **SC-05** | On new providers system mouse/keyboard is off until explicitly enabled; clipboard access is off by default; free cross-call held input is absent until cleanup ownership is credible. | New-provider default refuses system input/clipboard; typing does not silently overwrite/restore the clipboard without explicit authorization. |
+| **SC-06** | Native work runs in a separate current-user, non-elevated helper over local-only bounded IPC. Protocol version/helper identity are checked; the helper never decides product-level grants. | Missing/mismatched helper refuses clearly; no network listener; helper kill invalidates handles and no late reply is accepted. |
+| **SC-07** | Logs/events/audit MUST be metadata-only by default: no screenshots, full typed text, clipboard content, full AX tree or credentials. Opt-in diagnostics are redacted and bounded. | Sample-secret scans and log inspection find no secret content; retention/cleanup is documented. |
+| **PL-01** | Windows is the first native provider. WSL jobs/schedules are handled by the harness/job runner, not by typing into a terminal via CUA. macOS comes next behind the same host/event contract. | Windows slice passes its gate before macOS is required; WSL job is checked through the job runner while only chat/app use needs CUA. |
+| **PL-02** | Move the Windows provider to optional legacy only after macOS passes the daily-use gate on the owner's real Mac. Do not move the harness, report boundary or shared host contract to legacy with it. | A macOS real task passes all state/fail-safe/authority gates; default macOS build no longer requires the Windows provider. |
+| **QA-01** | Deterministic fake-provider tests MUST cover the authority, snapshot, outcome, cancellation, bounds and UI-state invariants on every applicable target. Real Windows/macOS acceptance and manual checks are reported separately. | Tests named in the build guide pass; reports say exactly what was run and what remains manual/not run. |
+
+### Guardrails
+
+**The implementing agent MUST:**
+
+- treat this brief, the [build guide](personal-assistant-build-guide.md), and the [assessment](cross-platform-improvement-plan.md) as the source of truth, in that order after the owner's current instruction;
+- preserve the existing Linux/background capabilities while introducing the shared contract, rather than starting with a parallel rewrite;
+- derive visible state from actual executor/workflow events and make every authority check enforceable in Rust host/helper code;
+- choose the least invasive capable mechanism and verify work through fresh evidence;
+- keep each implementation change inside the current phase gate, with tests and honest reporting.
+
+**The implementing agent MUST NOT:**
+
+- broaden the product into a commercial service, multi-tenant fleet product, universal computer-use clone, code-mode platform or plugin marketplace;
+- let a model grant access, change an autonomy envelope, disable safety controls, dismiss orange/red, or define its own “success”;
+- display fake work, fake pointer travel, a fabricated target, or green completion for a dispatched-but-unverified action;
+- silently retry an action that may have taken effect, infer app consent from an OS grant, or bypass the host executor from a batch/tool/harness shortcut;
+- place report delivery, chat accounts, destination credentials or task planning inside the native helper;
+- implement all example workflows as special cases instead of general capability families;
+- claim a gate passed using mocked events alone, skipped tests, or only one platform's compile as evidence for another.
+
+## 3. Product parts and ownership
 
 The assistant is a composition, not one monolithic MCP process:
 
@@ -66,7 +119,7 @@ The **overall product** becomes a general assistant when the harness can compose
 
 This is deliberately broader than “cron jobs and Node.js”. Node, WSL jobs, browser research and health checks are acceptance examples for the generic capability families—not the limits of the product.
 
-## 3. Human-visible state model
+## 4. Human-visible state model
 
 The interface must make the real task state obvious without turning the screen into a dashboard. The primary persistent indicator is a compact assistant status surface. A target-window border can appear when a desktop target is active; it is not drawn around arbitrary windows while idle.
 
@@ -101,7 +154,7 @@ The blue breathing border means **“the assistant is doing actual work here”*
 - The overlay can show permitted metadata only—task/action label, app/window display name, state, elapsed time, short error summary. It does not display typed secrets, full clipboard content, full accessibility text, or screenshot previews by default.
 - No magic motion is required to make state legible: colour + label + icon + state transition provide the meaning; motion is optional polish.
 
-## 4. Trusted events drive the interface
+## 5. Trusted events drive the interface
 
 The visible state is produced by the **host/executor**, not by model self-report, screenshots of the UI, or an animation API controlled by the model. The harness subscribes to a local operation stream (alongside ordinary MCP tool results) with information such as:
 
@@ -119,7 +172,7 @@ The exact transport can be a harness-owned local side channel rather than changi
 
 State is derived from actual lifecycle, not one tool return value. For example, a task stays blue while it is still working after an action is dispatched; a successful fresh observation can move it toward a verified completion, while an unconfirmed effect moves it to orange. The visual layer never turns a dispatch into a green success. A helper crash with a possibly effective action makes the task red and invalidates old handles.
 
-## 5. Fail-safe controls and toggleable autonomy
+## 6. Fail-safe controls and toggleable autonomy
 
 The interface should include real controls, not just status colours. The guiding rule is **safe by default, explicitly armed by the owner, always interruptible, and never re-armed by the model**.
 
@@ -163,7 +216,7 @@ Controls can be arranged as a small set of grouped switches and one prominent pa
 - Removing or hiding the visual overlay must never weaken enforcement; hiding is a display preference only.
 - Fail-safe controls cover the harness's own work. A user-scheduled background job may continue after the interactive agent stops if it is explicitly owned/persisted as a schedule; the report clearly says so rather than pretending “Stop” reversed a server launch.
 
-## 6. First proof, then breadth
+## 7. First proof, then breadth
 
 The first end-to-end assistant demo should be deliberately narrow but real:
 

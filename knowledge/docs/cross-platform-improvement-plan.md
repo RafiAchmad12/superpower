@@ -8,7 +8,7 @@
 
 This report compares the current `superpower-mcp` implementation with all ten documents in the [Computer Use research bundle](computer-use-research/README.md). It then adapts the findings to the owner's actual goal: a **personal, general AI agent assistant that can do real work on the owner's laptop while they are away**, initially on Windows and later natively on macOS. It is not a commercial product for everyone.
 
-The desktop-control layer remains a core capability, but it is no longer the whole product. The assistant is composed of a **dedicated harness and visible interface**, the **Superpower MCP host and native providers**, and a **separately built report platform**. The [personal assistant product brief](personal-assistant-product-brief.md) is the normative UI, state, autonomy, and fail-safe contract for that product; this report owns the code gap analysis and implementation gates.
+The desktop-control layer remains a core capability, but it is no longer the whole product. The assistant is composed of a **dedicated harness and visible interface**, the **Superpower MCP host and native providers**, and a **separately built report platform**. The [personal assistant product brief](personal-assistant-product-brief.md) is the normative definition, specification sheet, and guardrail contract; the [AI agent build guide](personal-assistant-build-guide.md) turns it into implementation slices and verification steps. This report owns the code gap analysis and phase gates.
 
 Evidence in this report is distinguished as follows:
 

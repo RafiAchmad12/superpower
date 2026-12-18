@@ -99,6 +99,6 @@ Runtime files live in `~/.config/superpower-mcp/`:
   cargo clippy --all-targets -- -D warnings
   cargo test
   ```
-- **Architecture, Flows & Use Cases:** See [User Flow & Use Cases](knowledge/docs/user-flow-and-use-cases.md) and [Development Plan](knowledge/docs/development-plan.md).
-- **Personal Assistant Direction & UI Contract:** See the [Product Brief](knowledge/docs/personal-assistant-product-brief.md) for the general-assistant scope, four-state visible interface, toggleable fail-safe, and trusted-event contract.
+- **Personal Assistant Direction & UI Contract:** See the [Product Brief](knowledge/docs/personal-assistant-product-brief.md) for the definition, normative specification sheet, guardrails, four-state visible interface, toggleable fail-safe, and trusted-event contract.
+- **AI Agent Build Guide:** See the [Build Guide](knowledge/docs/personal-assistant-build-guide.md) for the required contracts, gated implementation slices, verification evidence, and copy-paste handoff prompt.
 - **Windows/macOS Assessment & Gates:** See the [Cross-Platform Assessment](knowledge/docs/cross-platform-improvement-plan.md) for the gap analysis, capability families, phased build gates, and Windows-to-legacy path.
