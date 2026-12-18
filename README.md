@@ -100,3 +100,4 @@ Runtime files live in `~/.config/superpower-mcp/`:
   cargo test
   ```
 - **Architecture, Flows & Use Cases:** See [User Flow & Use Cases](knowledge/docs/user-flow-and-use-cases.md) and [Development Plan](knowledge/docs/development-plan.md).
+- **Windows/macOS Expansion:** See the [Cross-Platform Assessment](knowledge/docs/cross-platform-improvement-plan.md) for the gap analysis, personal-tool scope, and phased implementation plan.
