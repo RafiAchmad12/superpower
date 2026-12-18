@@ -302,41 +302,6 @@ For each implementation task:
 
 Do not proceed to the next phase unless the owner asks or the gate is demonstrably satisfied. Do not hide an unverified limitation behind a green summary.
 
-## 9. Copy-paste prompt for the implementation agent
-
-Use the prompt below for a new agent session. Replace `{{TASK}}` with one slice from section 5. If it is left as written, the default assignment is the first Phase 0 slice.
-
-```text
-You are the implementation agent for my personal AI assistant project at {{PROJECT_ROOT}}.
-
-First read, in full and in this order:
-1. knowledge/docs/personal-assistant-build-guide.md
-2. knowledge/docs/personal-assistant-product-brief.md
-3. knowledge/docs/cross-platform-improvement-plan.md
-4. AGENTS.md
-Then inspect the relevant current source, tests and git status.
-
-The product is my personal general-purpose AI assistant for my laptop(s), not a commercial product. Windows is first, macOS comes later behind the same contract, and Windows becomes optional legacy only after macOS passes the daily-use gate. Use the capability families and product boundaries in the brief; do not hard-code Node, cron, health or news outside the general harness design.
-
-Assignment:
-{{TASK}}
-
-If no task is supplied, use: “Phase 0, first safe slice — introduce the portable operation/outcome/error contract and fake provider, begin fixing the unsafe retry and stale-handle behavior, and add the deterministic state/event tests. Do not start the Windows native helper yet.”
-
-Before editing, state your slice, intended files, contract impact and out-of-scope boundaries. If the assignment conflicts with a guardrail or requires an unresolved product decision, stop and explain instead of weakening the requirement.
-
-Non-negotiable rules:
-- Every read/capture/input goes through the host executor and application authorization. No model, prompt, frontend or batch shortcut is an authority.
-- Never show dispatched as success; fresh evidence is required for confirmation. Unknown outcome latches red and is never auto-retried.
-- Visible state is white idle, breathing blue working, orange needs attention, red blocked/error requiring human intervention, driven by real events. No fake cursor for accessibility/UIA/AX actions.
-- System input, clipboard and risky local workloads are off unless explicitly in the owner’s armed envelope. Toggles remove real authority before the next operation. The model cannot change grants, budgets or safety controls.
-- Keep harness, Superpower MCP/host, native helper and separate report platform boundaries. No report/chat code in the helper or MCP.
-- Preserve existing unrelated behavior and user changes. Work on one gate/slice at a time.
-- Add tests for success, boundary and uncertain/failure paths. Run available formatters/linters/tests. Distinguish mock/fake-provider checks from real Windows/macOS manual checks, and do not claim unfinished gates.
-
-Finish with the handoff report format from section 8: summary, files, contract/gate impact, verification actually run, limitations and next slice. Do not start the next gate unless asked.
-```
-
 ## 10. Final checklist before calling a slice done
 
 - [ ] The change belongs to one named slice/gate; no opportunist architecture rewrite.
